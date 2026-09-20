@@ -50,6 +50,12 @@ type Flags struct {
 	b []byte
 }
 
+// invalidFlagMarker poisons the wire bytes when an Add method is handed
+// something the flattened form cannot express: a space, which is the separator
+// between flags. Validate rejects the marker, so the invalid state needs no
+// field of its own and travels through Clone and clears on Reset for free.
+const invalidFlagMarker = 0x00
+
 func (f Flags) IsEmpty() bool {
 	return len(f.b) == 0
 }
@@ -69,17 +75,51 @@ func (f Flags) String() string {
 }
 
 func (f *Flags) Add(flagType FlagType) {
+	f.checkType(flagType)
 	f.b = append(f.b, ' ', byte(flagType))
 }
 
 func (f *Flags) AddTokenBytes(flagType FlagType, token []byte) {
+	f.checkType(flagType)
+	f.checkToken(containsSpace(token))
 	f.b = append(f.b, ' ', byte(flagType))
 	f.b = append(f.b, token...)
 }
 
 func (f *Flags) AddTokenString(flagType FlagType, token string) {
+	f.checkType(flagType)
+	f.checkToken(containsSpace(token))
 	f.b = append(f.b, ' ', byte(flagType))
 	f.b = append(f.b, token...)
+}
+
+// checkType poisons the value when the flag type is a space, the one flag
+// type that would vanish into the separators and leave the rest of the flags
+// meaning something else. Every other non-letter survives flattening and is
+// caught by Validate.
+func (f *Flags) checkType(flagType FlagType) {
+	if flagType == ' ' {
+		f.b = append(f.b, invalidFlagMarker)
+	}
+}
+
+// checkToken poisons the value when a token carries a space. That space is
+// the one thing Validate cannot see afterwards: "Oa b" is byte-identical to an
+// opaque token followed by the base64-key flag, so the request would quietly
+// ask for something else.
+func (f *Flags) checkToken(hasSpace bool) {
+	if hasSpace {
+		f.b = append(f.b, invalidFlagMarker)
+	}
+}
+
+func containsSpace[T ~string | ~[]byte](token T) bool {
+	for i := range len(token) {
+		if token[i] == ' ' {
+			return true
+		}
+	}
+	return false
 }
 
 // Common TTL values cached to reduce allocations.
@@ -96,6 +136,7 @@ var cachedInts = map[int]string{
 }
 
 func (f *Flags) AddInt(flagType FlagType, value int) {
+	f.checkType(flagType)
 	f.b = append(f.b, ' ', byte(flagType))
 	if cached, ok := cachedInts[value]; ok {
 		f.b = append(f.b, cached...)
@@ -105,26 +146,33 @@ func (f *Flags) AddInt(flagType FlagType, value int) {
 }
 
 func (f *Flags) AddInt64(flagType FlagType, value int64) {
+	f.checkType(flagType)
 	f.b = append(f.b, ' ', byte(flagType))
 	f.b = strconv.AppendInt(f.b, value, 10)
 }
 
 func (f *Flags) AddUint64(flagType FlagType, value uint64) {
+	f.checkType(flagType)
 	f.b = append(f.b, ' ', byte(flagType))
 	f.b = strconv.AppendUint(f.b, value, 10)
 }
 
-// Validate reports whether the flags can be serialized.
+// Validate reports whether the flags can be serialized as the caller meant
+// them.
 //
-// Every flag must start with an ASCII letter: the protocol defines no other
-// flag. A token byte may not be CR or LF, which would end the command line
-// early, and an opaque token must fit MaxOpaqueLength. A space inside a token
-// starts another flag, which must start with a letter too.
+// It rejects what the Add methods recorded (a space in a token or as a flag
+// type, which would split one flag into several), and scans the wire bytes for
+// the rules that survive flattening: every flag starts with an ASCII letter,
+// as every flag the protocol defines does; a token byte is above 0x20 and not
+// DEL; a flag the protocol gives a token (C, D, E, F, J, M, N, O, R, T) has a
+// non-empty one; an opaque token fits MaxOpaqueLength. The scan is what covers
+// a Flags assembled from raw bytes inside this package, which fuzzing does.
 //
 // The letter rule is also a guard: memcached 1.6.40 and later answer an ms
 // whose flag starts with a byte that is neither a letter nor a digit (such as
 // '!') with CLIENT_ERROR before reading the data block, then run the value as
-// command lines.
+// command lines. A flag without its token made memcached before 1.6.45 read
+// past the end of the command line.
 func (f Flags) Validate() error {
 	for i := 0; i < len(f.b); {
 		i = flagsSkipSpaces(f.b, i)
@@ -132,18 +180,27 @@ func (f Flags) Validate() error {
 			break
 		}
 
-		if c := f.b[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+		c := f.b[i]
+		if c == invalidFlagMarker {
+			return errFlagSplit
+		}
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
 			return &InvalidRequestError{Message: "flag " + strconv.Quote(string([]byte{c})) + " does not start with an ASCII letter"}
 		}
-		flagType := FlagType(f.b[i])
+		flagType := FlagType(c)
 		i++
 
 		start := i
 		for i < len(f.b) && f.b[i] != ' ' {
-			if f.b[i] == '\r' || f.b[i] == '\n' {
-				return &InvalidRequestError{Message: "flags contain CR or LF"}
+			if c := f.b[i]; c == invalidFlagMarker {
+				return errFlagSplit
+			} else if c < ' ' || c == 0x7f {
+				return &InvalidRequestError{Message: "flag " + string(flagType) + " has a token containing a control character"}
 			}
 			i++
+		}
+		if i == start && takesToken(flagType) {
+			return &InvalidRequestError{Message: "flag " + string(flagType) + " needs a token"}
 		}
 		if flagType == FlagOpaque && i-start > MaxOpaqueLength {
 			return &InvalidRequestError{Message: "opaque token exceeds maximum length of " + strconv.Itoa(MaxOpaqueLength) + " bytes"}
@@ -151,6 +208,20 @@ func (f Flags) Validate() error {
 	}
 
 	return nil
+}
+
+// errFlagSplit reports the invalidFlagMarker an Add method left.
+var errFlagSplit = &InvalidRequestError{Message: "flag cannot be sent as written: a token or a flag type contains a space"}
+
+// takesToken reports whether the protocol document gives flagType a token:
+// "C(token)", "T(token)" and so on.
+func takesToken(flagType FlagType) bool {
+	switch flagType {
+	case FlagCAS, FlagDelta, FlagExplicitCAS, FlagClientFlags, FlagInitialValue,
+		FlagMode, FlagVivify, FlagOpaque, FlagRecache, FlagTTL:
+		return true
+	}
+	return false
 }
 
 // writeTo appends the wire bytes, separators included. It exists so that the

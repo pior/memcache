@@ -186,6 +186,18 @@ func TestFlags_EveryAddSeparates(t *testing.T) {
 	}
 }
 
+func TestFlags_Validate_AcceptsEveryDefinedFlag(t *testing.T) {
+	for _, flagType := range definedFlagTypes {
+		t.Run(string(flagType), func(t *testing.T) {
+			var f Flags
+			f.Add(flagType)
+			if err := f.Validate(); err != nil {
+				t.Errorf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
 func TestFlags_Validate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -199,6 +211,16 @@ func TestFlags_Validate(t *testing.T) {
 		{name: "a long token is fine for a flag that is not opaque", flags: flagsOnWire(" M" + strings.Repeat("S", MaxOpaqueLength+1))},
 		{name: "flag type is CR", flags: flagsOnWire(" \r"), wantErr: true},
 		{name: "flag type is LF", flags: flagsOnWire(" \n"), wantErr: true},
+		{name: "first letters of the ASCII range", flags: flagsOnWire(" A Z a z")},
+		{name: "flag type is a symbol memcached runs the value after", flags: flagsOnWire(" !x"), wantErr: true},
+		{name: "flag type is a digit", flags: flagsOnWire(" 1"), wantErr: true},
+		{name: "flag type is between Z and a", flags: flagsOnWire(" [x"), wantErr: true},
+		{name: "flag type is just before A", flags: flagsOnWire(" @"), wantErr: true},
+		{name: "flag type is just after z", flags: flagsOnWire(" {"), wantErr: true},
+		{name: "flag type is NUL", flags: flagsOnWire(" \x00"), wantErr: true},
+		{name: "flag type is not ASCII", flags: flagsOnWire(" \x80"), wantErr: true},
+		{name: "a space in a token starts a flag that is not a letter", flags: flagsOnWire(" T0 !x"), wantErr: true},
+		{name: "flag after the first is not a letter", flags: flagsOnWire(" v !x"), wantErr: true},
 		{name: "token carries CR", flags: flagsOnWire(" Otok\rmn"), wantErr: true},
 		{name: "token carries LF", flags: flagsOnWire(" Otok\nmn"), wantErr: true},
 	}
@@ -211,4 +233,14 @@ func TestFlags_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// definedFlagTypes lists every FlagType constant of the package.
+var definedFlagTypes = []FlagType{
+	FlagBase64Key, FlagReturnKey, FlagOpaque, FlagQuiet, FlagReturnCAS,
+	FlagReturnClientFlags, FlagReturnSize, FlagReturnTTL, FlagReturnValue,
+	FlagReturnHit, FlagReturnLastAccess, FlagCAS, FlagExplicitCAS, FlagTTL,
+	FlagClientFlags, FlagNoLRUBump, FlagRecache, FlagVivify, FlagMode,
+	FlagInvalidate, FlagDelta, FlagInitialValue, FlagRemoveValue, FlagWin,
+	FlagStale, FlagAlreadyWon,
 }

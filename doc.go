@@ -54,7 +54,8 @@
 // handed to a [ResponseFunc], batch responses are owned by the caller, so
 // their values can be kept without copying. Requests with the quiet flag, mn
 // and stats are rejected: by-position matching needs exactly one single-line
-// reply per request.
+// reply per request. An ms answered with CLIENT_ERROR or ERROR ends its
+// server's batch, and the requests after it get [ErrBatchAborted].
 //
 // # Circuit Breakers
 //

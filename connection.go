@@ -3,6 +3,7 @@ package memcache
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -172,6 +173,12 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 // as in Execute: the by-position matching needs exactly one single-line reply
 // per request.
 //
+// An ms answered with CLIENT_ERROR or ERROR ends the batch: the replies after
+// it are not read, and each later request gets ErrBatchAborted as its
+// Response.Error. Such a rejection can make the server run the ms value as
+// commands, whose replies would otherwise be taken for the later requests'.
+// The connection must then be closed, as after any CLIENT_ERROR.
+//
 // Deadline handling: The deadline is extended before reading each response to prevent
 // timeout due to cumulative time across multiple responses (inspired by Grafana PR #16).
 func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, error) {
@@ -218,8 +225,8 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 
 	// Read responses until the NoOp marker. Protocol errors (stored in
 	// Response.Error) do not stop the loop: the server keeps processing the
-	// pipelined requests that follow, and stopping early would leave their
-	// responses unread on the connection.
+	// pipelined requests that follow. The exception is an ms rejected with
+	// CLIENT_ERROR or ERROR, see abortsBatch.
 	responses := make([]*meta.Response, 0, len(reqs))
 
 	for {
@@ -251,6 +258,13 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		}
 
 		responses = append(responses, &resp)
+
+		if abortsBatch(reqs[len(responses)-1], &resp) {
+			for range len(reqs) - len(responses) {
+				responses = append(responses, &meta.Response{Error: ErrBatchAborted})
+			}
+			break
+		}
 	}
 
 	if len(responses) != len(reqs) {
@@ -265,6 +279,26 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 	}
 
 	return responses, nil
+}
+
+// abortsBatch reports whether resp, the reply to req, makes the rest of the
+// batch's replies untrustworthy. memcached answers an ms with CLIENT_ERROR or
+// ERROR when it rejects the command line, and some of those rejections happen
+// before it reads the data block: up to 1.6.39 for a line of more than 20
+// tokens, and still for a flag that starts with a byte that is neither a
+// letter nor a digit. The server then runs the value as command lines, and
+// their replies would be matched to the requests that follow. The other
+// commands carry no data block, so an error reply to them leaves the stream
+// in step, and SERVER_ERROR on an ms comes after the data block was read.
+func abortsBatch(req *meta.Request, resp *meta.Response) bool {
+	if req.Command != meta.CmdSet {
+		return false
+	}
+	if _, ok := errors.AsType[*meta.ClientError](resp.Error); ok {
+		return true
+	}
+	_, ok := errors.AsType[*meta.GenericError](resp.Error)
+	return ok
 }
 
 // ExecuteStats implements the StatsExecutor interface.

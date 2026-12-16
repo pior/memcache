@@ -561,3 +561,20 @@ func TestServerPool_ExecuteBatch_RejectsNoOpRequest(t *testing.T) {
 	assert.Equal(t, "v2", value)
 	assert.Equal(t, "0", strconv.FormatInt(sp.Metrics().Conns.DestroyedConns, 10), "the rejected batch must not destroy the connection")
 }
+
+func TestServerPool_ExecuteBatch_DestroysConnectionAfterRejectedSet(t *testing.T) {
+	conn := testutils.NewConnectionMock(f5Replies("CLIENT_ERROR options flags are too long\r\n"))
+	sp, err := NewServerPool("host:11211", Config{
+		MaxConnsPerServer: 1,
+		Dialer:            &mockDialer{conn: conn},
+	})
+	require.NoError(t, err)
+	t.Cleanup(sp.Close)
+
+	resps, err := sp.ExecuteBatch(t.Context(), f5Batch())
+	require.NoError(t, err)
+	require.Len(t, resps, 3)
+	assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+	assert.Eventually(t, func() bool { return sp.Metrics().Conns.DestroyedConns == 1 },
+		time.Second, time.Millisecond, "the connection holds unread replies and must be destroyed")
+}

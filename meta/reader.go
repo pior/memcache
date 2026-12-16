@@ -3,6 +3,7 @@ package meta
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"io"
 	"strconv"
@@ -254,15 +255,48 @@ func ReadResponse(r *bufio.Reader, resp *Response) error {
 // reply was left unread, or an extra one arrived), so the connection must be
 // closed.
 //
+// A key returned for a request with the base64-key flag must come back base64
+// encoded, with the b flag, as the protocol document promises.
+//
 // Protocol errors (resp.Error) are allowed after every command. Commands this
 // package does not model are not checked.
 func ValidateResponse(req *Request, resp *Response) error {
 	// A protocol error is a valid reply to every command, so resp.Error being
 	// set is not a validation failure.
-	if resp.Error != nil || statusAllowed(req, resp.Status) {
+	if resp.Error != nil {
 		return nil //nolint:nilerr // resp.Error is the server's reply, not a failure to validate
 	}
-	return &ParseError{Message: "unexpected " + string(resp.Status) + " reply to " + string(req.Command)}
+	if !statusAllowed(req, resp.Status) {
+		return &ParseError{Message: "unexpected " + string(resp.Status) + " reply to " + string(req.Command)}
+	}
+	return validateReturnedKey(req, resp)
+}
+
+// validateReturnedKey checks the key a k flag returns for a request with the
+// base64-key flag. memcached 1.6.45 and earlier returned the raw key bytes,
+// without b, for an item that a request created (N on mg or ma): a space in
+// the key adds tokens to the reply, and a CRLF splits it into lines that are
+// read as the replies to later requests.
+func validateReturnedKey(req *Request, resp *Response) error {
+	key, ok := resp.Flags.Get(FlagReturnKey)
+	if !ok || !req.HasFlag(FlagBase64Key) {
+		return nil
+	}
+	if !resp.Flags.Has(FlagBase64Key) || !isBase64Key(key) {
+		return &ParseError{Message: "the key returned for a base64-key request is not base64 encoded (memcached before 1.6.46 returns some raw)"}
+	}
+	return nil
+}
+
+// isBase64Key reports whether token is the standard base64 encoding of a key
+// of 1 to MaxKeyLength bytes, as memcached encodes a binary key.
+func isBase64Key(token []byte) bool {
+	var buf [MaxKeyLength + 2]byte // DecodedLen of the longest encoding
+	if len(token) == 0 || len(token) > base64.StdEncoding.EncodedLen(MaxKeyLength) {
+		return false
+	}
+	n, err := base64.StdEncoding.Strict().Decode(buf[:], token)
+	return err == nil && n > 0 && n <= MaxKeyLength
 }
 
 // statusAllowed reports whether req's command can produce status. The quiet

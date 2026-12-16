@@ -519,3 +519,19 @@ func TestConnection_ExecuteBatch_ErrorRepliesThatKeepTheBatch(t *testing.T) {
 		})
 	}
 }
+
+// memcached 1.6.45 and earlier return the raw key, without b, for an item a
+// request created: a CRLF in the key splits the reply into several lines, and
+// the next request on the connection would read one of them as its reply.
+func TestConnection_Execute_RejectsRawKeyForBase64Request(t *testing.T) {
+	conn, _ := newMockConnection("HD ka b\r\nEN\r\nx\r\n", "VA 2\r\nv2\r\n")
+	req := meta.NewRequest(meta.CmdGet, "YSBiDQpFTg0KeA==", nil).AddBase64Key().AddReturnKey()
+
+	called := false
+	err := conn.Execute(t.Context(), req, func(*meta.Response) { called = true })
+
+	var parseErr *meta.ParseError
+	require.ErrorAs(t, err, &parseErr)
+	assert.True(t, meta.ShouldCloseConnection(err), "the rest of the split reply is still on the connection")
+	assert.False(t, called, "fn must not see a reply that is out of step")
+}

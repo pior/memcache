@@ -61,3 +61,10 @@ With the batch ending there, the injected replies can no longer reach the
 reply-count check or the `*ParseError` close: those guards now back up the
 abort. Their mutants (`no_batch_bound`, `parse_error_reusable`) are checked
 with `read_past_ms_error` seeded too.
+
+`Connection.checkDrained` fails an operation when bytes already sit in the
+read buffer after its reply. Adding it left the state count unchanged: in
+every server behaviour above, nothing follows a complete reply that the other
+guards have not already handled. It is a backstop for behaviours the model
+leaves out, such as a reply split by a raw key with a CRLF (memcached before
+1.6.46, also caught by `meta.ValidateResponse`) or a proxy that adds a reply.

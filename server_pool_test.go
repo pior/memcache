@@ -578,3 +578,20 @@ func TestServerPool_ExecuteBatch_DestroysConnectionAfterRejectedSet(t *testing.T
 	assert.Eventually(t, func() bool { return sp.Metrics().Conns.DestroyedConns == 1 },
 		time.Second, time.Millisecond, "the connection holds unread replies and must be destroyed")
 }
+
+func TestServerPool_Execute_DestroysConnectionWithBytesLeft(t *testing.T) {
+	conn := testutils.NewConnectionMock("VA 2\r\nv1\r\nEN\r\n")
+	sp, err := NewServerPool("host:11211", Config{
+		MaxConnsPerServer: 1,
+		Dialer:            &mockDialer{conn: conn},
+	})
+	require.NoError(t, err)
+	t.Cleanup(sp.Close)
+
+	err = sp.Execute(t.Context(), meta.NewRequest(meta.CmdGet, "k1", nil).AddReturnValue(), func(*meta.Response) {})
+
+	var parseErr *meta.ParseError
+	require.ErrorAs(t, err, &parseErr)
+	assert.Eventually(t, func() bool { return sp.Metrics().Conns.DestroyedConns == 1 },
+		time.Second, time.Millisecond, "the stray reply must not reach the next operation")
+}

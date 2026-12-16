@@ -151,7 +151,24 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
 		return err
 	}
+	if err := c.checkDrained(); err != nil {
+		return err
+	}
 	fn(&c.response)
+	return nil
+}
+
+// checkDrained fails when bytes already sit in the read buffer after the reply
+// an operation waited for. memcached sends nothing unasked, so they mean the
+// stream is out of step: a reply split in two (such as a raw key with a CRLF,
+// from memcached before 1.6.46), or one the server or a proxy added. The bytes
+// would otherwise be read as the reply to the next operation on the
+// connection. This only sees bytes that arrived with the reply; later ones go
+// unnoticed until the next read.
+func (c *Connection) checkDrained() error {
+	if n := c.Reader.Buffered(); n > 0 {
+		return &meta.ParseError{Message: fmt.Sprintf("%d bytes left after the reply: the connection is out of step", n)}
+	}
 	return nil
 }
 
@@ -228,6 +245,7 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 	// pipelined requests that follow. The exception is an ms rejected with
 	// CLIENT_ERROR or ERROR, see abortsBatch.
 	responses := make([]*meta.Response, 0, len(reqs))
+	aborted := false
 
 	for {
 		// Extend deadline before each read to prevent cumulative timeout
@@ -263,7 +281,16 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 			for range len(reqs) - len(responses) {
 				responses = append(responses, &meta.Response{Error: ErrBatchAborted})
 			}
+			aborted = true
 			break
+		}
+	}
+
+	// An aborted batch leaves the rest of the stream unread on purpose; the
+	// rejected ms already gets the connection closed.
+	if !aborted {
+		if err := c.checkDrained(); err != nil {
+			return responses, err
 		}
 	}
 
@@ -341,6 +368,9 @@ func (c *Connection) ExecuteStats(ctx context.Context, args ...string) (map[stri
 	stats, err := meta.ReadStatsResponse(c.Reader)
 	if err != nil {
 		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
+	}
+	if err := c.checkDrained(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil

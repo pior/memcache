@@ -535,3 +535,75 @@ func TestConnection_Execute_RejectsRawKeyForBase64Request(t *testing.T) {
 	assert.True(t, meta.ShouldCloseConnection(err), "the rest of the split reply is still on the connection")
 	assert.False(t, called, "fn must not see a reply that is out of step")
 }
+
+// Bytes that arrive with a reply and belong to no request mean the stream is
+// out of step: the next operation would read them as its reply. Each case's
+// mock reply carries the stray bytes in the same read.
+func TestConnection_RejectsBytesLeftAfterReply(t *testing.T) {
+	const stray = "EN\r\n"
+
+	t.Run("Execute", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + stray)
+
+		called := false
+		err := conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) { called = true })
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+		assert.True(t, meta.ShouldCloseConnection(err))
+		assert.False(t, called, "fn must not see a reply from a stream that is out of step")
+	})
+
+	t.Run("ExecuteBatch", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "MN\r\n" + stray)
+
+		_, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1")})
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+	})
+
+	t.Run("a single byte", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "E")
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) {}), &parseErr)
+	})
+
+	t.Run("Ping", func(t *testing.T) {
+		conn, _ := newMockConnection("MN\r\n" + stray)
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Ping(t.Context()), &parseErr)
+	})
+
+	t.Run("ExecuteStats", func(t *testing.T) {
+		conn, _ := newMockConnection("STAT pid 1\r\nEND\r\n" + stray)
+
+		stats, err := conn.ExecuteStats(t.Context())
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+		assert.Nil(t, stats)
+	})
+
+	// The aborted batch leaves the value's replies unread on purpose: the
+	// rejected ms already gets the connection closed.
+	t.Run("aborted batch", func(t *testing.T) {
+		conn, _ := newMockConnection(f5Replies("CLIENT_ERROR options flags are too long\r\n"))
+
+		resps, err := conn.ExecuteBatch(t.Context(), f5Batch())
+		require.NoError(t, err)
+		assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+	})
+
+	t.Run("replies read one at a time are fine", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n", "VA 2\r\nv2\r\n")
+
+		for _, want := range []string{"v1", "v2"} {
+			var got string
+			require.NoError(t, conn.Execute(t.Context(), getReq("k"), func(resp *meta.Response) { got = string(resp.Data) }))
+			assert.Equal(t, want, got)
+		}
+	})
+}

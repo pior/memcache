@@ -1,0 +1,30 @@
+name: Fuzz reminder
+
+# pull_request_target runs this file from the base branch with a token that can
+# comment, also on Dependabot and fork PRs. It must never check out or run the
+# PR's code.
+on:
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  remind:
+    name: Remind
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain how to fuzz this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "Fuzzing does not run on pull requests by default: \`go test\` only replays the seed corpora and committed crashers.
+
+          If this PR touches request encoding, response parsing or batching, a collaborator can fuzz its head commit by commenting:
+
+          - \`/fuzz\`: every target for 1m
+          - \`/fuzz 3m\`: every target for 3m (at most 10m)
+
+          The result is reported as the \`fuzz\` status on the head commit."

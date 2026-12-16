@@ -10,8 +10,8 @@ up:
       modules: true
   # - custom:
   #     name: Install golangci-lint
-  #     met?: which golangci-lint && golangci-lint --version | grep -q '2.13.2'
-  #     meet: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.13.2
+  #     met?: which golangci-lint && golangci-lint --version | grep -q '2.16.0'
+  #     meet: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.16.0
   # - memcached
 
 commands:

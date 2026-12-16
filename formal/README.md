@@ -58,5 +58,6 @@ regression test, like any other bug.
 | `serverpools` | `serverPools.getOrCreate`, `closeAll`, `Client.Close` | no pool left open after `Close`; an operation started after `Close` gets `ErrClientClosed`; termination |
 | `connsync` | `Connection.Execute`, `ExecuteBatch`, `checkExecutable`, `ServerPool.execRequestDirect`, `execBatchDirect`, `Commands.executeBatch`, `meta.ShouldCloseConnection` | no reply reaches a request it was not produced for; no connection returns to the pool owing a reply; a batch never holds more replies than requests |
 
-Planned: the full pool lifecycle with reaping and the maintenance pass, and
-breaker timeout attribution.
+| `lifecycle` | `Client.Execute` (entry check, routing), `serverPools.getOrCreate`, `reapDeparted`, `closeAll`, `Client.Close`, `maintenanceLoop`, `runMaintenancePass`, `ServerPool.acquireHealthy`, `checkIdleConnections`, puddle | no connection or pool left after `Close`; a reaped pool is closed; an operation issued after `Close` gets `ErrClientClosed`; capacity; reaping grace; `Close` returns |
+
+Planned: breaker timeout attribution.

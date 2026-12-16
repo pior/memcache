@@ -1,6 +1,9 @@
 package memcache
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // reapAfterMissedPasses is the number of consecutive maintenance passes a
 // server must be absent from the set before its pool is reaped. Reaping on the
@@ -20,6 +23,10 @@ type serverPools struct {
 	mu     sync.RWMutex
 	byAddr map[string]*poolEntry
 	closed bool
+
+	// closedEarly mirrors closed for isClosed, without the lock. closed stays
+	// the one getOrCreate and reapDeparted decide on.
+	closedEarly atomic.Bool
 }
 
 // poolEntry pairs a pool with its reaping state.
@@ -72,6 +79,15 @@ func (p *serverPools) getOrCreate(addr string, create func() (*ServerPool, error
 	return sp, nil
 }
 
+// isClosed reports whether closeAll has run. The Client's entry points check
+// it before anything else, so an operation issued after Close fails with
+// ErrClientClosed whatever the server list says: routing first would answer
+// ErrNoServers for an empty list. getOrCreate still checks under the lock for
+// an operation that overlaps Close.
+func (p *serverPools) isClosed() bool {
+	return p.closedEarly.Load()
+}
+
 // snapshot returns the current pools, so callers iterate without the lock.
 func (p *serverPools) snapshot() []*ServerPool {
 	p.mu.RLock()
@@ -119,6 +135,7 @@ func (p *serverPools) closeAll() []*ServerPool {
 	defer p.mu.Unlock()
 
 	p.closed = true
+	p.closedEarly.Store(true)
 	pools := make([]*ServerPool, 0, len(p.byAddr))
 	for _, entry := range p.byAddr {
 		pools = append(pools, entry.sp)

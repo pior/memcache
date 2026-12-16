@@ -311,6 +311,9 @@ func NewClient(servers Servers, config Config) *Client {
 // deliberate design decision and may change; use [Client.FlushAll] to flush
 // every server.
 func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc) (err error) {
+	if c.pools.isClosed() {
+		return ErrClientClosed
+	}
 	addr, err := c.selectServerForKey(req.Key)
 	if err != nil {
 		return err
@@ -365,6 +368,9 @@ func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc
 func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, error) {
 	if len(reqs) == 0 {
 		return nil, nil
+	}
+	if c.pools.isClosed() {
+		return nil, ErrClientClosed
 	}
 
 	for _, req := range reqs {
@@ -456,10 +462,11 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 }
 
 // Close closes the client and destroys all connections in all pools.
-// It is safe to call multiple times. Operations issued after Close fail.
-// Close stops the maintenance loop, waits for any in-flight pass to
-// finish, then blocks until in-flight operations return their
-// connections to the pools.
+// It is safe to call multiple times. Operations issued after Close fail with
+// ErrClientClosed. Close stops the maintenance loop, waits for any in-flight
+// pass to finish, then blocks until in-flight operations return their
+// connections to the pools. So Close must not be called from a ResponseFunc:
+// it would wait forever for the connection that callback holds.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		// Stop the maintenance goroutine and wait for it to exit, so no
@@ -595,6 +602,9 @@ type ServerStats struct {
 // Servers are flushed concurrently; a failure on any server is preserved and
 // all failures are combined with errors.Join.
 func (c *Client) FlushAll(ctx context.Context) error {
+	if c.pools.isClosed() {
+		return ErrClientClosed
+	}
 	servers := c.servers.List()
 	if len(servers) == 0 {
 		return ErrNoServers
@@ -651,6 +661,9 @@ func (c *Client) flushServer(ctx context.Context, addr string) error {
 // ("items", "slabs", "settings"), several for the ones that take parameters
 // ("cachedump", "1", "100").
 func (c *Client) Stats(ctx context.Context, args ...string) ([]ServerStats, error) {
+	if c.pools.isClosed() {
+		return nil, ErrClientClosed
+	}
 	servers := c.servers.List()
 	if len(servers) == 0 {
 		return nil, ErrNoServers

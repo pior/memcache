@@ -1,10 +1,14 @@
----
 name: Fuzz
 
+# Fuzzing is too slow to run on every pull request. `go test` already replays
+# every target's seed corpus and committed crashers, so a pull request is only
+# fuzzed on request: a collaborator comments `/fuzz` (or `/fuzz 3m`), and the
+# result is reported as the `fuzz` commit status on the PR's head commit.
 on:
-  pull_request:
+  issue_comment:
+    types: [created]
   schedule:
-    # Nightly, so a regression surfaces without waiting for someone to run it.
+    # Nightly, so a regression surfaces without waiting for someone to ask.
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
@@ -13,42 +17,175 @@ on:
         required: false
         default: 5m
 
+permissions:
+  contents: read
+
+# Every comment on a PR triggers this workflow; only /fuzz comments share a
+# group, so an unrelated comment cannot cancel a fuzz run in progress.
+concurrency:
+  group: fuzz-${{ github.event.issue.number || github.ref }}-${{ github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/fuzz') }}
+  cancel-in-progress: true
+
 jobs:
-  fuzz:
-    name: Fuzz
+  # Resolves what to fuzz and for how long. It never checks out the code, so it
+  # can hold the write permissions needed to report back on the PR.
+  start:
+    name: Start
+    if: >-
+      github.event_name != 'issue_comment' || (
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/fuzz') &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+      )
     runs-on: ubuntu-latest
-
+    permissions:
+      pull-requests: read
+      issues: write
+      statuses: write
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      fuzztime: ${{ steps.resolve.outputs.fuzztime }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - name: Resolve commit and duration
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          COMMENT: ${{ github.event.comment.body }}
+          PR: ${{ github.event.issue.number }}
+          INPUT_FUZZTIME: ${{ inputs.fuzztime }}
+        run: |
+          if [ "$EVENT" != "issue_comment" ]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "fuzztime=${INPUT_FUZZTIME:-5m}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+          # `/fuzz` or `/fuzz <n>s|<n>m`, at most 10m per target.
+          first_line=$(printf '%s\n' "$COMMENT" | head -n1 | tr -d '\r')
+          if [[ "$first_line" =~ ^/fuzz[[:space:]]*$ ]]; then
+            fuzztime=1m
+          elif [[ "$first_line" =~ ^/fuzz[[:space:]]+([1-9][0-9]{0,2})([sm])[[:space:]]*$ ]]; then
+            n=${BASH_REMATCH[1]} unit=${BASH_REMATCH[2]}
+            seconds=$n
+            if [ "$unit" = m ]; then seconds=$(( n * 60 )); fi
+            if (( seconds > 600 )); then
+              echo "::error::Duration $n$unit is over the 10m limit"
+              exit 1
+            fi
+            fuzztime="$n$unit"
+          else
+            echo "::error::Expected '/fuzz' or '/fuzz <duration>' such as '/fuzz 3m', got: $first_line"
+            exit 1
+          fi
+
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "fuzztime=$fuzztime" >> "$GITHUB_OUTPUT"
+
+      - name: Acknowledge the comment
+        if: github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          FUZZTIME: ${{ steps.resolve.outputs.fuzztime }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=eyes --silent
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+            -f state=pending -f context=fuzz -f target_url="$RUN_URL" \
+            -f description="Fuzzing every target for $FUZZTIME"
+
+      - name: Flag a comment that could not be handled
+        if: failure() && github.event_name == 'issue_comment'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=confused --silent
+
+  targets:
+    name: List targets
+    needs: start
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.start.outputs.sha }}
+
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
 
-      # A pull request gets a short run on every target; the nightly and
-      # manual runs go deeper.
-      - name: Pick duration
-        id: duration
+      - name: List fuzz targets
+        id: list
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "fuzztime=40s" >> "$GITHUB_OUTPUT"
-          else
-            echo "fuzztime=${{ inputs.fuzztime || '5m' }}" >> "$GITHUB_OUTPUT"
-          fi
+          matrix=$(for pkg in . ./meta; do
+            go test -list '^Fuzz' "$pkg" | grep '^Fuzz' | jq -R --arg pkg "$pkg" '{pkg: $pkg, target: .}'
+          done | jq -cs .)
+          echo "$matrix" | jq .
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: ${{ matrix.target }}
+    needs: [start, targets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # The account runs at most 20 jobs at once, shared with every other
+      # workflow: leave room for the CI of the pull requests themselves.
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.start.outputs.sha }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
 
       - name: Fuzz
-        run: ./scripts/fuzz.sh "${{ steps.duration.outputs.fuzztime }}"
+        run: ./scripts/fuzz.sh "${{ needs.start.outputs.fuzztime }}" "${{ matrix.target }}"
 
       # A crash is written under <pkg>/testdata/fuzz/<Target>/; keep it so the
       # input can be committed as a regression test.
       - name: Upload crashers
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
-          name: fuzz-crashers
-          path: |
-            testdata/fuzz/**
-            meta/testdata/fuzz/**
+          name: fuzz-crashers-${{ matrix.target }}
+          path: ${{ matrix.pkg }}/testdata/fuzz/${{ matrix.target }}/
           if-no-files-found: ignore
+
+  report:
+    name: Report
+    needs: [start, targets, fuzz]
+    # Not on cancel: a newer /fuzz cancelled this run and owns the status now.
+    if: ${{ !cancelled() && github.event_name == 'issue_comment' && needs.start.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      statuses: write
+    steps:
+      - name: Report the result on the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          SHA: ${{ needs.start.outputs.sha }}
+          FUZZTIME: ${{ needs.start.outputs.fuzztime }}
+          RESULT: ${{ needs.fuzz.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$RESULT" = "success" ]; then
+            state=success reaction=rocket description="No crash in $FUZZTIME per target"
+          else
+            state=failure reaction=-1 description="Fuzzing $RESULT, see the run for crashers"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+            -f state="$state" -f context=fuzz -f target_url="$RUN_URL" -f description="$description"
+          gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content="$reaction" --silent

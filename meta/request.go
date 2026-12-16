@@ -82,10 +82,6 @@ func (f *Flags) AddTokenString(flagType FlagType, token string) {
 	f.b = append(f.b, token...)
 }
 
-// checkType records a flag type that is not one of the protocol's letters.
-// Every FlagType the meta protocol defines is an ASCII letter, so anything
-// else would either be rejected by the server or, for a space or a line
-// terminator, change the shape of the command line.
 // Common TTL values cached to reduce allocations.
 // Note: strconv.Itoa already caches 0-100, so we only cache larger values that are
 // common in memcached usage.
@@ -120,9 +116,15 @@ func (f *Flags) AddUint64(flagType FlagType, value uint64) {
 
 // Validate reports whether the flags can be serialized.
 //
-// It holds the rules ValidateRequest used to apply inline: no flag type or
-// token byte may be CR or LF, which would end the command line early, and an
-// opaque token must fit MaxOpaqueLength.
+// Every flag must start with an ASCII letter: the protocol defines no other
+// flag. A token byte may not be CR or LF, which would end the command line
+// early, and an opaque token must fit MaxOpaqueLength. A space inside a token
+// starts another flag, which must start with a letter too.
+//
+// The letter rule is also a guard: memcached 1.6.40 and later answer an ms
+// whose flag starts with a byte that is neither a letter nor a digit (such as
+// '!') with CLIENT_ERROR before reading the data block, then run the value as
+// command lines.
 func (f Flags) Validate() error {
 	for i := 0; i < len(f.b); {
 		i = flagsSkipSpaces(f.b, i)
@@ -130,10 +132,10 @@ func (f Flags) Validate() error {
 			break
 		}
 
-		flagType := FlagType(f.b[i])
-		if flagType == '\r' || flagType == '\n' {
-			return &InvalidRequestError{Message: "flags contain CR or LF"}
+		if c := f.b[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return &InvalidRequestError{Message: "flag " + strconv.Quote(string([]byte{c})) + " does not start with an ASCII letter"}
 		}
+		flagType := FlagType(f.b[i])
 		i++
 
 		start := i

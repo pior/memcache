@@ -430,3 +430,92 @@ func TestConnection_ExecuteBatch_DoesNotRearmAfterCancellation(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, responses, 1)
 }
+
+// f5Batch is a batch whose ms memcached rejects before reading the data block
+// (up to 1.6.39 for more than 20 tokens): the server then runs the value as
+// commands. The ms carries 17 flags, as on the wire in the F5 probe.
+func f5Batch() []*meta.Request {
+	set := meta.NewRequest(meta.CmdSet, "k1", []byte("mg evil v\r\nmn"))
+	for range 17 {
+		set.AddTTL(0)
+	}
+	return []*meta.Request{getReq("k0"), set, getReq("k2")}
+}
+
+// f5Replies are memcached's replies to f5Batch when it rejects the ms line with
+// rejection: the value's commands answer before the real reply to k2.
+func f5Replies(rejection string) string {
+	return "VA 2\r\nv0\r\n" +
+		rejection +
+		"VA 4\r\nEVIL\r\n" + "MN\r\n" + // the value, run as commands
+		"VA 2\r\nv2\r\n" + "MN\r\n"
+}
+
+func TestConnection_ExecuteBatch_StopsAtRejectedSet(t *testing.T) {
+	rejections := []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{"CLIENT_ERROR", "CLIENT_ERROR options flags are too long\r\n", "CLIENT_ERROR: options flags are too long"},
+		{"ERROR", "ERROR\r\n", "ERROR"},
+	}
+
+	for _, tt := range rejections {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, _ := newMockConnection(f5Replies(tt.reply))
+
+			resps, err := conn.ExecuteBatch(t.Context(), f5Batch())
+			require.NoError(t, err)
+			require.Len(t, resps, 3)
+
+			assert.Equal(t, "v0", string(resps[0].Data), "a reply read before the rejection is kept")
+			require.Error(t, resps[1].Error)
+			assert.Equal(t, tt.want, resps[1].Error.Error())
+			assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+			assert.Empty(t, resps[2].Data, "the reply to the value's mg must not reach k2")
+			assert.True(t, meta.ShouldCloseConnection(resps[1].Error))
+		})
+	}
+
+	t.Run("rejected ms is the last request", func(t *testing.T) {
+		reqs := f5Batch()[:2]
+		conn, _ := newMockConnection("VA 2\r\nv0\r\n" + "CLIENT_ERROR bad command line format\r\n" + "VA 4\r\nEVIL\r\n" + "MN\r\n" + "MN\r\n")
+
+		resps, err := conn.ExecuteBatch(t.Context(), reqs)
+		require.NoError(t, err)
+		require.Len(t, resps, 2)
+		assert.Equal(t, "v0", string(resps[0].Data))
+		require.Error(t, resps[1].Error)
+		assert.Equal(t, "CLIENT_ERROR: bad command line format", resps[1].Error.Error())
+	})
+}
+
+// Only an ms can have its data block run as commands. An error reply to
+// another command, or SERVER_ERROR to an ms (sent after the data block was
+// read), leaves the stream in step, so the batch goes on.
+func TestConnection_ExecuteBatch_ErrorRepliesThatKeepTheBatch(t *testing.T) {
+	tests := []struct {
+		name  string
+		first *meta.Request
+		reply string
+	}{
+		{"CLIENT_ERROR to ma", meta.NewRequest(meta.CmdArithmetic, "k1", nil), "CLIENT_ERROR cannot increment or decrement non-numeric value\r\n"},
+		{"CLIENT_ERROR to mg", getReq("k1"), "CLIENT_ERROR bad command line format\r\n"},
+		{"ERROR to md", meta.NewRequest(meta.CmdDelete, "k1", nil), "ERROR\r\n"},
+		{"SERVER_ERROR to ms", meta.NewRequest(meta.CmdSet, "k1", []byte("x")), "SERVER_ERROR out of memory storing object\r\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, _ := newMockConnection(tt.reply + "VA 2\r\nv2\r\n" + "MN\r\n")
+
+			resps, err := conn.ExecuteBatch(t.Context(), []*meta.Request{tt.first, getReq("k2")})
+			require.NoError(t, err)
+			require.Len(t, resps, 2)
+			assert.Error(t, resps[0].Error)
+			assert.NoError(t, resps[1].Error)
+			assert.Equal(t, "v2", string(resps[1].Data))
+		})
+	}
+}

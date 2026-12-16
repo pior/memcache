@@ -175,3 +175,47 @@ func TestCommands_Touch_UnexpectedStatus(t *testing.T) {
 	require.ErrorContains(t, err, "touch failed with status: NS")
 	assert.Equal(t, "Status(0)", status.String(), "a failed touch reports no status")
 }
+
+// F5 through the high-level batch: the value's injected reply must not reach
+// the request after the rejected ms.
+func TestClient_ExecuteBatch_StopsAtRejectedSet(t *testing.T) {
+	mockConn := testutils.NewConnectionMock(f5Replies("CLIENT_ERROR options flags are too long\r\n"))
+	client := newTestClient(t, mockConn)
+
+	resps, err := client.ExecuteBatch(t.Context(), f5Batch())
+	require.NoError(t, err)
+	require.Len(t, resps, 3)
+	assert.Equal(t, "v0", string(resps[0].Data))
+	assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+	assert.Empty(t, resps[2].Data)
+}
+
+// A flag that does not start with a letter is rejected before anything is
+// written: memcached 1.6.40+ answers such an ms before reading its data block,
+// then runs the value as commands.
+func TestClient_RejectsFlagNotStartingWithLetter(t *testing.T) {
+	set := meta.NewRequest(meta.CmdSet, "k1", []byte("md victim\r\n"))
+	set.Flags.AddTokenString(meta.FlagType('!'), "x")
+
+	t.Run("Execute", func(t *testing.T) {
+		mockConn := testutils.NewConnectionMock()
+		client := newTestClient(t, mockConn)
+
+		err := client.Execute(t.Context(), set, func(*meta.Response) {})
+
+		var invalidRequest *InvalidRequestError
+		require.ErrorAs(t, err, &invalidRequest)
+		assert.Empty(t, mockConn.GetWrittenRequest(), "no bytes must reach the connection")
+	})
+
+	t.Run("ExecuteBatch", func(t *testing.T) {
+		mockConn := testutils.NewConnectionMock()
+		client := newTestClient(t, mockConn)
+
+		_, err := client.ExecuteBatch(t.Context(), []*meta.Request{getReq("k0"), set})
+
+		var invalidRequest *InvalidRequestError
+		require.ErrorAs(t, err, &invalidRequest)
+		assert.Empty(t, mockConn.GetWrittenRequest(), "no bytes must reach the connection")
+	})
+}

@@ -9,10 +9,12 @@
 (* the same connection (the pool hands a connection to one operation at a *)
 (* time):                                                                  *)
 (*   Connection.Execute and ServerPool.execRequestDirect (single request); *)
-(*   Connection.ExecuteBatch and ServerPool.execBatchDirect (pipeline);    *)
+(*   Connection.ExecuteBatch and ServerPool.execBatchDirect (pipeline),    *)
+(*   with abortsBatch (an ms answered with CLIENT_ERROR or ERROR ends it);  *)
 (*   Commands.executeBatch (rejects a batch with any error reply);         *)
 (*   checkExecutable (no quiet request, no mn in a batch);               *)
-(*   meta.ValidateRequest, meta.ValidateResponse, meta.ShouldCloseConnection; *)
+(*   meta.ValidateRequest (including the flag first-byte check),          *)
+(*   meta.ValidateResponse, meta.ShouldCloseConnection;                    *)
 (*   ServerPool.acquireHealthy's checkAlive probe (Buffered or readable).  *)
 (* The bufio.Writer is modelled (wbuf): requests written but not flushed  *)
 (* go out with the next flush. The bufio.Reader is not: s2c is everything *)
@@ -20,7 +22,10 @@
 (*                                                                         *)
 (* The server process follows memcached 1.6.39 (proto_text.c, memcached.c) *)
 (* as catalogued in the "Server behaviours" table of README.md. 1.6.39 is  *)
-(* the worst case: from 1.6.40 a too_many ms has its data swallowed.       *)
+(* the worst case: from 1.6.40 an ms with too many flags has its data      *)
+(* swallowed. 1.6.40+ still runs the data of an ms whose flag starts with  *)
+(* a byte that is neither a letter nor a digit; the client rejects that    *)
+(* flag (an "invalid" request).                                            *)
 (*   - one reply per request, the nominal one suppressed by the q flag     *)
 (*     (mg: EN, ms: HD, md: HD); errors are never suppressed;              *)
 (*   - SERVER_ERROR as the single reply (ms swallows its data block);      *)
@@ -34,7 +39,9 @@
 (* Not modelled: ma, flush_all, stats (ExecuteStats destroys the          *)
 (* connection on any error), extstore, TLS.                                *)
 (*                                                                         *)
-(* Mutant names a seeded bug; ConnSync.mutant-*.cfg must catch each one:   *)
+(* Mutant is a set of seeded bugs ({} for the real code); each           *)
+(* ConnSync.mutant-*.cfg must be caught. A guard that only backs up another *)
+(* is checked with that other guard seeded away too.                       *)
 (*   "parse_error_reusable"  a *ParseError keeps the connection           *)
 (*   "client_error_reusable" a *ClientError keeps the connection          *)
 (*   "release_on_timeout"    a socket timeout keeps the connection         *)
@@ -43,6 +50,9 @@
 (*                           writes it, not all of them first              *)
 (*   "accept_unframeable"    quiet requests and a caller's mn are sent, as *)
 (*                           before the F1 fix                             *)
+(*   "read_past_ms_error"    ExecuteBatch reads on after an ms answered    *)
+(*                           with CLIENT_ERROR or ERROR, as before the F5  *)
+(*                           fix                                           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -50,12 +60,14 @@ CONSTANTS
     MaxOps,       \* operations run on the connection
     MaxBatch,     \* requests per batch
     MaxInjected,  \* replies to no request after a too_many ms
-    Mutant
+    Mutant        \* a set of seeded bugs, see above
 
-Mutants == {"none", "parse_error_reusable", "client_error_reusable",
-            "release_on_timeout", "no_batch_bound", "lazy_batch_validation",
-            "accept_unframeable"}
-ASSUME Mutant \in Mutants
+MutantNames == {"parse_error_reusable", "client_error_reusable",
+                "release_on_timeout", "no_batch_bound", "lazy_batch_validation",
+                "accept_unframeable", "read_past_ms_error"}
+ASSUME Mutant \subseteq MutantNames
+
+Seeded(m) == m \in Mutant
 
 (***************************************************************************)
 (* Requests. flaw is what is unusual about one:                           *)
@@ -96,7 +108,9 @@ SeqsUpTo(S, lo, hi) == UNION {[1..k -> S] : k \in lo..hi}
 (***************************************************************************)
 (* Replies: for is the id of the request that produced it (0: none).      *)
 (***************************************************************************)
-Errors == {"CLIENT_ERROR", "SERVER_ERROR", "ERROR"}
+\* ABORTED is not a server reply: ExecuteBatch gives it (ErrBatchAborted) to
+\* each request after an ms answered with CLIENT_ERROR or ERROR.
+Errors == {"CLIENT_ERROR", "SERVER_ERROR", "ERROR", "ABORTED"}
 
 \* Statuses the server produces for a well-formed request.
 Produces(cmd) ==
@@ -129,6 +143,7 @@ ErrKind(st) ==
     CASE st = "CLIENT_ERROR" -> "client"
       [] st = "SERVER_ERROR" -> "server"
       [] st = "ERROR"        -> "generic"
+      [] st = "ABORTED"      -> "aborted"
 
 \* meta.ShouldCloseConnection, and its conservative true for untyped errors
 \* (io.EOF, net timeouts).
@@ -136,17 +151,25 @@ ShouldClose(e) ==
     CASE e = "none"    -> FALSE
       [] e = "invalid" -> FALSE
       [] e = "server"  -> FALSE
-      [] e = "client"  -> Mutant # "client_error_reusable"
+      [] e = "client"  -> ~Seeded("client_error_reusable")
       [] e = "generic" -> TRUE
-      [] e = "parse"   -> Mutant # "parse_error_reusable"
-      [] e = "timeout" -> Mutant # "release_on_timeout"
+      [] e = "parse"   -> ~Seeded("parse_error_reusable")
+      [] e = "timeout" -> ~Seeded("release_on_timeout")
       [] e = "eof"     -> TRUE
+      [] e = "aborted" -> TRUE
 
 HasQuiet(rs) == \E k \in DOMAIN rs : rs[k].quiet
 
 \* checkExecutable: requests that cannot be matched to exactly one reply.
 Unframeable(r) == r.quiet \/ r.cmd = "mn"
-Checked == Mutant # "accept_unframeable"
+Checked == ~Seeded("accept_unframeable")
+
+\* abortsBatch: reply r to request q ends the batch.
+AbortsBatch(q, r) ==
+    ~Seeded("read_past_ms_error") /\ q.cmd = "ms" /\ r.st \in {"CLIENT_ERROR", "ERROR"}
+
+\* The ErrBatchAborted placeholders for the n requests left unread.
+Aborted(n) == [k \in 1..n |-> [for |-> 0, st |-> "ABORTED"]]
 
 (* --algorithm ConnSync
 
@@ -263,7 +286,7 @@ Loop:
         if Checked /\ \E k \in DOMAIN reqs : Unframeable(reqs[k]) then
             err := "invalid";
             goto Finish;
-        elsif Mutant # "lazy_batch_validation" /\ \E k \in DOMAIN reqs : reqs[k].flaw = "invalid" then
+        elsif ~Seeded("lazy_batch_validation") /\ \E k \in DOMAIN reqs : reqs[k].flaw = "invalid" then
             err := "invalid";
             goto Finish;
         else
@@ -295,9 +318,14 @@ Loop:
                     goto Finish;
                 elsif r.st = "MN" then
                     goto BCheck;
-                elsif Len(resps) = Len(reqs) /\ Mutant # "no_batch_bound" then
+                elsif Len(resps) = Len(reqs) /\ ~Seeded("no_batch_bound") then
                     err := "parse";
                     goto Finish;
+                elsif Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r) then
+                    \* The rest of the stream may answer the ms value's
+                    \* commands: it is left unread.
+                    resps := Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1);
+                    goto BCheck;
                 else
                     resps := Append(resps, r);
                     goto BRead;
@@ -534,7 +562,7 @@ BValidate == /\ pc["client"] = "BValidate"
                    THEN /\ err' = "invalid"
                         /\ pc' = [pc EXCEPT !["client"] = "Finish"]
                         /\ i' = i
-                   ELSE /\ IF Mutant # "lazy_batch_validation" /\ \E k \in DOMAIN reqs : reqs[k].flaw = "invalid"
+                   ELSE /\ IF ~Seeded("lazy_batch_validation") /\ \E k \in DOMAIN reqs : reqs[k].flaw = "invalid"
                               THEN /\ err' = "invalid"
                                    /\ pc' = [pc EXCEPT !["client"] = "Finish"]
                                    /\ i' = i
@@ -583,12 +611,15 @@ BRead == /\ pc["client"] = "BRead"
                           ELSE /\ IF r.st = "MN"
                                      THEN /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
                                           /\ UNCHANGED << resps, err >>
-                                     ELSE /\ IF Len(resps) = Len(reqs) /\ Mutant # "no_batch_bound"
+                                     ELSE /\ IF Len(resps) = Len(reqs) /\ ~Seeded("no_batch_bound")
                                                 THEN /\ err' = "parse"
                                                      /\ pc' = [pc EXCEPT !["client"] = "Finish"]
                                                      /\ resps' = resps
-                                                ELSE /\ resps' = Append(resps, r)
-                                                     /\ pc' = [pc EXCEPT !["client"] = "BRead"]
+                                                ELSE /\ IF Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r)
+                                                           THEN /\ resps' = Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1)
+                                                                /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
+                                                           ELSE /\ resps' = Append(resps, r)
+                                                                /\ pc' = [pc EXCEPT !["client"] = "BRead"]
                                                      /\ err' = err
             \/ /\ s2c = <<>> /\ peerClosed
                /\ err' = "eof"

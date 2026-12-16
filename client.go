@@ -351,6 +351,10 @@ func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc
 // and stats are rejected with an *InvalidRequestError before anything is
 // written (see Connection.ExecuteBatch).
 //
+// An ms answered with CLIENT_ERROR or ERROR ends its server's batch: the later
+// requests sent to that server get ErrBatchAborted as their Response.Error
+// (see Connection.ExecuteBatch).
+//
 // A request without a key (flush_all) goes to the server the ServerSelector
 // picks for the empty key: one server, not all of them. This routing is not a
 // deliberate design decision and may change; use [Client.FlushAll] to flush

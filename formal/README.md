@@ -34,6 +34,10 @@ A model that checks clean proves nothing until it is shown to catch bugs, so
 the mutants are part of the check: if one stops being caught, `tlc.sh` fails.
 Prefer mutants that re-introduce a bug this repository actually had.
 
+A guard that only backs up another one cannot be caught alone: the first guard
+hides it. Such a mutant config seeds both bugs, which is why `Mutant` is a set
+in `ConnSync` (`Mutant = {"no_batch_bound", "read_past_ms_error"}`).
+
 ## Editing a model
 
 1. Edit the PlusCal algorithm (inside the `(* --algorithm ... *)` comment).

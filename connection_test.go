@@ -132,7 +132,7 @@ func TestConnection_ExecuteBatch_ResponseCountMismatch(t *testing.T) {
 
 	var parseErr *meta.ParseError
 	require.ErrorAs(t, err, &parseErr)
-	assert.Len(t, resps, 1)
+	assert.Nil(t, resps, "no reply of an out-of-step stream is returned")
 }
 
 // More responses than requests means the connection is desynchronized. The
@@ -428,7 +428,7 @@ func TestConnection_ExecuteBatch_DoesNotRearmAfterCancellation(t *testing.T) {
 	responses, err := conn.ExecuteBatch(ctx, []*meta.Request{getReq("k1"), getReq("k2")})
 
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.Len(t, responses, 1)
+	assert.Nil(t, responses, "a reply read before the failure is not validated yet")
 }
 
 // f5Batch is a batch whose ms memcached rejects before reading the data block

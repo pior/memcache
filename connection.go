@@ -123,10 +123,6 @@ func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn Response
 	if err := checkExecutable(req); err != nil {
 		return err
 	}
-	return c.execute(ctx, req, fn)
-}
-
-func (c *Connection) execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
 	resp, err := c.roundTrip(ctx, req)
 	if err != nil {
 		return err
@@ -306,7 +302,7 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		}
 	}
 
-	// As in execute, bytes left behind only matter on a connection that goes
+	// As in roundTrip, bytes left behind only matter on a connection that goes
 	// back to the pool: a reply with a closing error gets it destroyed, and
 	// an aborted batch leaves the rest of the stream unread on purpose.
 	if !slices.ContainsFunc(responses, closesConnection) {
@@ -405,14 +401,12 @@ func (c *Connection) ExecuteStats(ctx context.Context, args ...string) (map[stri
 // The check is bounded by the earlier of the context deadline and the
 // connection's default timeout.
 func (c *Connection) Ping(ctx context.Context) error {
-	req := meta.NewRequest(meta.CmdNoOp, "", nil)
-
-	var status meta.StatusType
-	if err := c.execute(ctx, req, func(resp *meta.Response) { status = resp.Status }); err != nil {
+	resp, err := c.roundTrip(ctx, meta.NewRequest(meta.CmdNoOp, "", nil))
+	if err != nil {
 		return err
 	}
-	if status != meta.StatusMN {
-		return fmt.Errorf("health check failed: %s", status)
+	if resp.Status != meta.StatusMN {
+		return fmt.Errorf("health check failed: %s", resp.Status)
 	}
 	return nil
 }

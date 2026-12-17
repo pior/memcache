@@ -2,6 +2,7 @@ package memcache
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
 	"strconv"
@@ -1775,5 +1776,29 @@ func TestIntegration_FarFutureTTL(t *testing.T) {
 			require.True(t, item.Status.OK(), "item stored with a future expiration was immediately unreadable")
 			require.Equal(t, string(value), string(item.Value))
 		})
+	}
+}
+
+// A key returned for a base64-key request comes back base64 encoded with the b
+// flag, including for an item the request itself created. memcached 1.6.45 and
+// earlier returned that one raw, which the client rejects.
+func TestIntegration_ReturnedBase64Key(t *testing.T) {
+	client := createTestClient(t)
+	ctx := context.Background()
+
+	rawKey := []byte(uniqueKey("it:b64") + " \r\nEN\r\n")
+	key := base64.StdEncoding.EncodeToString(rawKey)
+
+	create := meta.NewRequest(meta.CmdArithmetic, key, nil).AddBase64Key().AddVivify(0).AddInitialValue(5).AddReturnKey()
+	get := meta.NewRequest(meta.CmdGet, key, nil).AddBase64Key().AddReturnKey().AddReturnValue()
+
+	for _, req := range []*meta.Request{create, get} {
+		var returned string
+		err := client.Execute(ctx, req, func(resp *meta.Response) {
+			token, _ := resp.Flags.Get(meta.FlagReturnKey)
+			returned = string(token)
+		})
+		require.NoError(t, err, "memcached before 1.6.46 returns this key raw")
+		assert.Equal(t, key, returned)
 	}
 }

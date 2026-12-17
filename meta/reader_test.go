@@ -1,6 +1,8 @@
 package meta
 
 import (
+	"bufio"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -70,4 +72,58 @@ func TestValidateResponse(t *testing.T) {
 			t.Errorf("error = %q, want %q", got, want)
 		}
 	})
+}
+
+// Replies observed from memcached to "mg <key> b k v" (or "mg <key> b k" for
+// the HD one) for an item created by "ma <key> b N0 J5", where the raw key is
+// "a b\r\nEN\r\nx", "plainkey" or "eA== b".
+const (
+	base64ReplyFixed      = "VA 1 kYSBiDQpFTg0KeA== b\r\n5\r\n" // 1.6.47
+	base64ReplyRawPlain   = "VA 1 kplainkey\r\n7\r\n"           // 1.6.45
+	base64ReplyRawSpace   = "HD ka b\r\nEN\r\nx\r\n"            // 1.6.45: one reply split into three lines
+	base64ReplyFakeBase64 = "VA 1 keA== b\r\n5\r\n"             // 1.6.45, raw key "eA== b" passes for base64
+)
+
+func TestValidateResponse_ReturnedBase64Key(t *testing.T) {
+	bk := func() *Request { return NewRequest(CmdGet, "a2V5", nil).AddBase64Key().AddReturnKey().AddReturnValue() }
+
+	tests := []struct {
+		name    string
+		req     *Request
+		reply   string
+		wantErr bool
+	}{
+		{"base64 key returned with b", bk(), base64ReplyFixed, false},
+		{"raw key without b", bk(), base64ReplyRawPlain, true},
+		{"raw key with a space faking the b flag", NewRequest(CmdGet, "a2V5", nil).AddBase64Key().AddReturnKey(), base64ReplyRawSpace, true},
+		// Indistinguishable from a real base64 key: the reply stays in step,
+		// only the returned key is wrong.
+		{"raw key that is valid base64", bk(), base64ReplyFakeBase64, false},
+		{"b without k returns no key", NewRequest(CmdGet, "a2V5", nil).AddBase64Key().AddReturnValue(), "VA 1\r\n5\r\n", false},
+		{"k without b may return a raw key", NewRequest(CmdGet, "key", nil).AddReturnKey().AddReturnValue(), base64ReplyRawPlain, false},
+		{"base64 key not padded", bk(), "VA 1 kYSBi b\r\n5\r\n", false},
+		{"empty key token", bk(), "VA 1 k b\r\n5\r\n", true},
+		{"base64 of a key over 250 bytes", bk(), "VA 1 k" + base64.StdEncoding.EncodeToString(make([]byte, MaxKeyLength+1)) + " b\r\n5\r\n", true},
+		{"base64 of a 250-byte key", bk(), "VA 1 k" + base64.StdEncoding.EncodeToString(make([]byte, MaxKeyLength)) + " b\r\n5\r\n", false},
+		{"protocol error", bk(), "CLIENT_ERROR bad data chunk\r\n", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var resp Response
+			if err := ReadResponse(bufio.NewReader(strings.NewReader(tt.reply)), &resp); err != nil {
+				t.Fatalf("ReadResponse() error = %v", err)
+			}
+
+			err := ValidateResponse(tt.req, &resp)
+			if tt.wantErr == (err == nil) {
+				t.Fatalf("ValidateResponse() = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				if _, ok := errors.AsType[*ParseError](err); !ok {
+					t.Errorf("error = %T, want *ParseError so the connection is closed", err)
+				}
+			}
+		})
+	}
 }

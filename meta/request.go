@@ -416,10 +416,13 @@ func (r *Request) AddReturnLastAccess() *Request { r.Flags.Add(FlagReturnLastAcc
 func (r *Request) AddTTL(seconds int) *Request { r.Flags.AddInt(FlagTTL, seconds); return r }
 
 // AddCAS adds the 'C' flag for compare-and-swap conditional updates.
-// Supported by: ms, md.
+// Supported by: ms, md, ma, mg.
 // Typical use: optimistic locking, prevent lost updates in read-modify-write.
 // Token: CAS value from a previous get response, e.g. 12345.
-// Returns EX status if the item's CAS doesn't match.
+// On ms, md and ma, returns EX status if the item's CAS doesn't match.
+// On mg with v, a matching CAS returns HD and no value (the caller's copy is
+// current), a different one returns VA. That needs memcached 1.6.40 or
+// later: older servers ignore C on mg and send the value.
 // The flag is unconditionally added, even if already present.
 func (r *Request) AddCAS(value uint64) *Request { r.Flags.AddUint64(FlagCAS, value); return r }
 

@@ -8,7 +8,10 @@ behaviour it relies on.
 
 ## puddle, as the model abstracts it
 
-Read in `jackc/puddle/v2` v2.2.2 (`pool.go`):
+Read in `jackc/puddle/v2` v2.2.4 (`pool.go`), the version in `go.mod`. From
+v2.2.2 it changes only `TryAcquire` and `CreateResource`, which the client
+does not call, and `acquireSemAll`, whose new panic on zero `AcquireAllIdle`
+never reaches (it returns first when nothing is idle):
 
 - `Acquire` waits on a semaphore held by checked-out and constructing
   connections, with the caller's context. `Close` does not wake it: it wakes
@@ -41,6 +44,14 @@ replaces did not see it because it did not model routing. The fix (an atomic
 flag checked first by every entry point) is modelled; the `route_first` mutant
 restores the old order.
 
+`Close` must not be called from a `ResponseFunc`: it waits for every
+checked-out connection, including the one the callback holds. The model does
+not include nested calls; the `Close` doc says so.
+
+An operation that takes a pool just before the reaper or `Close` closes it gets
+`ErrPoolClosed`. The model allows it: it is inherent to closing a pool that an
+operation already holds.
+
 ## The serverpools model it replaces
 
 `serverpools` modelled `getOrCreate` and `closeAll` alone. Its two mutants:
@@ -54,14 +65,6 @@ restores the old order.
   operation issued after `Close`, and one that overlaps `Close` may get
   `ErrPoolClosed` anyway. It only changes which error such an operation gets.
   `TestServerPools_AfterCloseAll` keeps that order.
-
-`Close` must not be called from a `ResponseFunc`: it waits for every
-checked-out connection, including the one the callback holds. The model does
-not include nested calls; the `Close` doc says so.
-
-An operation that takes a pool just before the reaper or `Close` closes it gets
-`ErrPoolClosed`. The model allows it: it is inherent to closing a pool that an
-operation already holds.
 
 ## Bounds
 

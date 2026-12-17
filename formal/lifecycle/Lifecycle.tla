@@ -15,7 +15,7 @@
 (*   acquired, at most MaxConnsPerServer + 1 attempts),                    *)
 (*   execRequestDirect (release, or destroy on a closing error),           *)
 (*   checkIdleConnections (idle connections may be destroyed).             *)
-(* puddle v2.2.2 is abstracted per pool as closed / idle / out / total,    *)
+(* puddle v2.2.4 is abstracted per pool as closed / idle / out / total,    *)
 (* from its source:                                                        *)
 (*   - Acquire waits on a semaphore until a slot frees, and only then sees *)
 (*     that the pool closed (ErrClosedPool);                               *)

@@ -41,8 +41,10 @@ type OpResult struct {
 // must be safe for concurrent use.
 //
 // An operation that fails before it is routed to a server is not observed:
-// one issued after Close (ErrClientClosed), or with no server to pick
-// (ErrNoServers).
+// one issued after Close (ErrClientClosed), with no server to pick
+// (ErrNoServers), or, for ExecuteBatch and the Multi* methods, with an
+// invalid request (a *meta.InvalidRequestError, not wrapped in an OpError),
+// which fails the whole batch before any server is contacted.
 //
 // StartOp is called when an operation begins. It returns a context to use for
 // the operation — carrying, for example, a tracing span so downstream work

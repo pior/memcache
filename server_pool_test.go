@@ -8,8 +8,10 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,6 +79,73 @@ func TestServerPool_BreakerOpensOnDialFailures(t *testing.T) {
 
 	err := sp.Execute(context.Background(), req, discardResponse)
 	assert.ErrorIs(t, err, ErrBreakerOpen)
+}
+
+// hangingDialer never connects, like a host that drops packets: the dial ends
+// only when its context does, with the error net's dialer gives then.
+func hangingDialer() Dialer {
+	return dialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: ctx.Err()}
+	})
+}
+
+// A dial cut short by DialTimeout is the server's failure, as an I/O timeout
+// under OperationTimeout is, so a host that drops packets opens the breaker.
+// The caller's own deadline stays excluded.
+func TestServerPool_BreakerCountsDialTimeouts(t *testing.T) {
+	newPool := func(t *testing.T, dialer Dialer, dialTimeout time.Duration) *ServerPool {
+		t.Helper()
+		sp, err := NewServerPool("test:11211", Config{
+			MaxConnsPerServer: 2,
+			OperationTimeout:  time.Second,
+			DialTimeout:       dialTimeout,
+			Dialer:            dialer,
+			Breaker:           tripFastBreaker(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(sp.pool.Close)
+		return sp
+	}
+	req := meta.NewRequest(meta.CmdGet, "key", nil)
+
+	t.Run("DialTimeout counts", func(t *testing.T) {
+		sp := newPool(t, hangingDialer(), 10*time.Millisecond)
+
+		for range 2 {
+			err := sp.Execute(context.Background(), req, discardResponse)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			assert.NotErrorIs(t, err, context.DeadlineExceeded, "it would read as the caller's deadline")
+		}
+
+		assert.Equal(t, gobreaker.StateOpen, sp.breaker.State())
+	})
+
+	t.Run("the caller's deadline does not", func(t *testing.T) {
+		sp := newPool(t, hangingDialer(), time.Minute)
+
+		for range 4 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			err := sp.Execute(ctx, req, discardResponse)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+
+		counts := sp.breaker.Counts()
+		assert.Equal(t, "failures=0 exclusions=4",
+			fmt.Sprintf("failures=%d exclusions=%d", counts.TotalFailures, counts.TotalExclusions))
+	})
+
+	t.Run("other dial errors keep their cause", func(t *testing.T) {
+		refused := dialFunc(func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		})
+		sp := newPool(t, refused, time.Second)
+
+		err := sp.Execute(context.Background(), req, discardResponse)
+		require.ErrorIs(t, err, syscall.ECONNREFUSED)
+		assert.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
 }
 
 // A caller canceling its context says nothing about the server: it must not
@@ -511,6 +580,112 @@ func TestServerPool_ResponseFuncPanicReleasesSlot(t *testing.T) {
 	})
 }
 
+// The breaker counts the exchange with the server, not what the ResponseFunc
+// does with the reply. A reply received is a success even when fn then panics,
+// or calls runtime.Goexit as t.FailNow does: it must not count as a failure,
+// and must not hold on to a half-open probe slot.
+func TestServerPool_BreakerCountsTheReplyNotTheResponseFunc(t *testing.T) {
+	req := meta.NewRequest(meta.CmdSet, "key", []byte("value"))
+
+	// newPool returns a pool whose server answers every operation, until down
+	// is set: dials then fail.
+	newPool := func(t *testing.T) (sp *ServerPool, down *atomic.Bool, dials *atomic.Int32) {
+		t.Helper()
+		down, dials = &atomic.Bool{}, &atomic.Int32{}
+		dialer := dialFunc(func(context.Context, string, string) (net.Conn, error) {
+			if down.Load() {
+				return nil, net.ErrClosed
+			}
+			dials.Add(1)
+			return testutils.NewConnectionMock("HD\r\n", "HD\r\n"), nil
+		})
+		sp, err := NewServerPool("test:11211", Config{
+			MaxConnsPerServer: 1,
+			OperationTimeout:  time.Second,
+			Dialer:            dialer,
+			Breaker: BreakerConfig{
+				Enabled:          true,
+				TripMinRequests:  1,
+				TripFailureRatio: 1,
+				OpenDuration:     20 * time.Millisecond,
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(sp.pool.Close)
+		return sp, down, dials
+	}
+
+	// execute runs Execute on its own goroutine, so that a Goexit ends only
+	// that goroutine, and describes how Execute ended.
+	execute := func(sp *ServerPool, fn ResponseFunc) string {
+		ended := make(chan string, 1)
+		go func() {
+			returned := false
+			defer func() {
+				if v := recover(); v != nil {
+					ended <- fmt.Sprintf("panic: %v", v)
+				} else if !returned {
+					ended <- "goexit"
+				}
+			}()
+			err := sp.Execute(context.Background(), req, fn)
+			returned = true
+			ended <- fmt.Sprintf("returned: %v", err)
+		}()
+		return <-ended
+	}
+
+	breakerCounts := func(sp *ServerPool) string {
+		m := sp.Metrics().Breaker
+		return fmt.Sprintf("%s successes=%d failures=%d", m.State, m.TotalSuccesses, m.TotalFailures)
+	}
+
+	exits := []struct {
+		name  string
+		fn    ResponseFunc
+		ended string
+	}{
+		{"panic", func(*meta.Response) { panic("fn failed") }, "panic: fn failed"},
+		{"goexit", func(*meta.Response) { runtime.Goexit() }, "goexit"},
+	}
+
+	for _, exit := range exits {
+		t.Run(exit.name, func(t *testing.T) {
+			t.Run("closed breaker counts a success", func(t *testing.T) {
+				sp, _, dials := newPool(t)
+
+				for range 3 {
+					assert.Equal(t, exit.ended, execute(sp, exit.fn))
+				}
+				assert.Equal(t, "closed successes=3 failures=0", breakerCounts(sp))
+				assert.Equal(t, int32(3), dials.Load(),
+					"each connection fn did not return on must be destroyed")
+
+				assert.Equal(t, "returned: <nil>", execute(sp, discardResponse))
+				assert.Equal(t, "closed successes=4 failures=0", breakerCounts(sp))
+			})
+
+			t.Run("half-open probe closes the breaker", func(t *testing.T) {
+				sp, down, _ := newPool(t)
+
+				down.Store(true)
+				require.ErrorIs(t, sp.Execute(context.Background(), req, discardResponse), net.ErrClosed)
+				require.Equal(t, "open successes=0 failures=0", breakerCounts(sp))
+				down.Store(false)
+				require.Eventually(t, func() bool {
+					return sp.Metrics().Breaker.State == BreakerHalfOpen
+				}, time.Second, time.Millisecond)
+
+				assert.Equal(t, exit.ended, execute(sp, exit.fn))
+				assert.Equal(t, "closed successes=0 failures=0", breakerCounts(sp))
+
+				assert.Equal(t, "returned: <nil>", execute(sp, discardResponse))
+				assert.Equal(t, "closed successes=1 failures=0", breakerCounts(sp))
+			})
+		})
+	}
+}
+
 // TestNewServerPool_AppliesDefaults guards the exported constructor against
 // a zero-value Config: without defaults a zero MaxConnsPerServer is rejected
 // by the pool and a zero OperationTimeout leaves pings unbounded.
@@ -594,4 +769,125 @@ func TestServerPool_Execute_DestroysConnectionWithBytesLeft(t *testing.T) {
 	require.ErrorAs(t, err, &parseErr)
 	assert.Eventually(t, func() bool { return sp.Metrics().Conns.DestroyedConns == 1 },
 		time.Second, time.Millisecond, "the stray reply must not reach the next operation")
+}
+
+// Execute calls fn only when a usable reply came back, and then returns the
+// connection to the pool unless the reply carries a closing error. The decision
+// rests on the reply as received, not on what fn does to it.
+func TestServerPool_Execute_ReleaseOrDestroy(t *testing.T) {
+	setReq := meta.NewRequest(meta.CmdSet, "key", []byte("value"))
+	tests := []struct {
+		name  string
+		reply string
+		fn    func(*meta.Response)
+		want  string
+	}{
+		{"reply", "HD\r\n", func(*meta.Response) {},
+			"err=<nil> fn=1 idle=1 destroyed=0"},
+		{"closing reply error", "CLIENT_ERROR bad data chunk\r\n", func(*meta.Response) {},
+			"err=<nil> fn=1 idle=0 destroyed=1"},
+		{"closing reply error cleared by fn", "CLIENT_ERROR bad data chunk\r\n", func(resp *meta.Response) { resp.Error = nil },
+			"err=<nil> fn=1 idle=0 destroyed=1"},
+		{"reply the command cannot produce", "VA 1\r\nx\r\n", func(*meta.Response) {},
+			"err=*meta.ParseError fn=0 idle=0 destroyed=1"},
+		{"bytes left after the reply", "HD\r\nHD\r\n", func(*meta.Response) {},
+			"err=*meta.ParseError fn=0 idle=0 destroyed=1"},
+	}
+
+	breakers := []struct {
+		name   string
+		config BreakerConfig
+	}{
+		{"without breaker", BreakerConfig{}},
+		{"with breaker", BreakerConfig{Enabled: true}},
+	}
+
+	for _, breaker := range breakers {
+		t.Run(breaker.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					sp, err := NewServerPool("host:11211", Config{
+						MaxConnsPerServer: 1,
+						Dialer:            &mockDialer{conn: testutils.NewConnectionMock(tt.reply)},
+						Breaker:           breaker.config,
+					})
+					require.NoError(t, err)
+					t.Cleanup(sp.Close)
+
+					calls := 0
+					err = sp.Execute(t.Context(), setReq, func(resp *meta.Response) {
+						calls++
+						tt.fn(resp)
+					})
+
+					errKind := "<nil>"
+					if parseErr, ok := errors.AsType[*meta.ParseError](err); ok {
+						errKind = fmt.Sprintf("%T", parseErr)
+					} else if err != nil {
+						errKind = err.Error()
+					}
+					summary := func() string {
+						m := sp.Metrics().Conns
+						return fmt.Sprintf("err=%s fn=%d idle=%d destroyed=%d", errKind, calls, m.IdleConns, m.DestroyedConns)
+					}
+					assert.Eventually(t, func() bool { return summary() == tt.want }, time.Second, time.Millisecond)
+					assert.Equal(t, tt.want, summary())
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkServerPool_Execute(b *testing.B) {
+	run := func(b *testing.B, breaker BreakerConfig) {
+		b.Helper()
+		mockConn := testutils.NewConnectionMock("HD\r\n")
+		mockConn.EnableCycling()
+		sp, err := NewServerPool("test:11211", Config{
+			MaxConnsPerServer: 1,
+			Dialer:            &mockDialer{conn: mockConn},
+			Breaker:           breaker,
+		})
+		require.NoError(b, err)
+		b.Cleanup(sp.Close)
+		req := meta.NewRequest(meta.CmdSet, "key", []byte("value"))
+
+		for b.Loop() {
+			if err := sp.Execute(context.Background(), req, discardResponse); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	b.Run("breaker disabled", func(b *testing.B) { run(b, BreakerConfig{}) })
+	b.Run("breaker enabled", func(b *testing.B) { run(b, BreakerConfig{Enabled: true}) })
+}
+
+// A request the client rejects itself (checkExecutable) is refused before a
+// connection is acquired and outside the breaker: it never dials, and never
+// takes a half-open probe slot.
+func TestServerPool_Execute_RejectsUnframeableBeforeAcquiring(t *testing.T) {
+	var dials atomic.Int32
+	sp, err := NewServerPool("test:11211", Config{
+		MaxConnsPerServer: 1,
+		OperationTimeout:  time.Second,
+		Dialer: dialFunc(func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return testutils.NewConnectionMock("EN\r\n"), nil
+		}),
+		Breaker: tripFastBreaker(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(sp.pool.Close)
+
+	quiet := meta.NewRequest(meta.CmdGet, "key", nil).AddReturnValue().AddQuiet()
+	err = sp.Execute(context.Background(), quiet, discardResponse)
+
+	var invalid *meta.InvalidRequestError
+	require.ErrorAs(t, err, &invalid)
+	opErr, ok := errors.AsType[*OpError](err)
+	require.True(t, ok, "the error is still wrapped in an *OpError")
+	assert.Equal(t, "get test:11211 key", opErr.Op+" "+opErr.Address+" "+opErr.Key)
+	assert.Equal(t, int32(0), dials.Load(), "no connection for a request that is never sent")
+	assert.Equal(t, gobreaker.Counts{}, sp.breaker.Counts(), "the breaker never sees it")
 }

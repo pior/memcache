@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,11 +87,11 @@ type Config struct {
 	//     MaxConnLifetime/MaxConnIdleTime, so limits are enforced even on a pool
 	//     no operations are flowing through (checkout/return also enforce them,
 	//     but that needs traffic to act);
-	//   - reaps the pool of any server absent from the server set for
-	//     reapAfterMissedPasses consecutive passes, so a client against a
-	//     dynamic server set (e.g. Kubernetes endpoints) does not accumulate a
-	//     pool — with its idle connections and its circuit breaker — for every
-	//     address it ever routed to.
+	//   - reaps the pool of any server absent from the server set for two
+	//     consecutive passes, so a client against a dynamic server set (e.g.
+	//     Kubernetes endpoints) does not accumulate a pool — with its idle
+	//     connections and its circuit breaker — for every address it ever
+	//     routed to.
 	//
 	// The interval is the resolution of this maintenance, not a deadline, so a
 	// longer period trades promptness for a bit less background work: an idle
@@ -97,7 +99,7 @@ type Config struct {
 	// pass (or the next operation routed to it); a connection past its
 	// lifetime/idle limit on an otherwise idle pool is pruned that much later;
 	// and a departed server's pool — its connections and breaker — survives up
-	// to reapAfterMissedPasses of these intervals before being reclaimed. Pick
+	// to two of these intervals before being reclaimed. Pick
 	// the period against how fast your server set churns and how long you can
 	// tolerate a dropped idle connection lingering; the default is a good
 	// starting point. A period long enough to matter against a churning set
@@ -151,7 +153,11 @@ type Config struct {
 	// handshake and the TLS handshake if applicable. Set it higher than
 	// OperationTimeout when TLS connections take longer to establish.
 	// The default is the resolved OperationTimeout, so the dial is always
-	// bounded.
+	// bounded. The caller's context deadline does not shorten a dial: a
+	// caller who gives up leaves it running for the next operation. A dial
+	// cut short by DialTimeout fails like an I/O timeout, with an error
+	// matching os.ErrDeadlineExceeded rather than context.DeadlineExceeded,
+	// and counts against the breaker.
 	DialTimeout time.Duration
 
 	// Dialer is used to create new connections. If nil, a default
@@ -363,8 +369,14 @@ func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc
 // deliberate design decision and may change; use [Client.FlushAll] to flush
 // every server.
 //
-// If any server batch fails, an error is returned and the responses are
-// discarded, including those from servers that succeeded.
+// A server's batch can fail on its own (dial, timeout, breaker open, a stream
+// out of step) without taking the others down. Once the requests are routed,
+// the result always holds one response per request: the server's reply, or,
+// for each request sent to a failed server, a placeholder whose Error is that
+// server's *OpError. The returned error then joins one *OpError per failed
+// server. A write without a reply may or may not have been applied. The
+// failures found before anything is sent (a closed client, an invalid request,
+// no server to route to) return nil responses.
 func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, error) {
 	if len(reqs) == 0 {
 		return nil, nil
@@ -373,8 +385,13 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 		return nil, ErrClientClosed
 	}
 
+	// Reject every invalid request before any server batch is sent: once one
+	// is, the batch can no longer fail as a whole.
 	for _, req := range reqs {
 		if err := checkExecutable(req); err != nil {
+			return nil, err
+		}
+		if err := meta.ValidateRequest(req); err != nil {
 			return nil, err
 		}
 	}
@@ -384,6 +401,7 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 		serverAddr string
 		reqs       []*meta.Request
 		indices    []int // original indices in reqs slice
+		err        error // set by the batch's goroutine when it fails
 	}
 
 	serverBatches := make(map[string]*serverBatch)
@@ -407,8 +425,6 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 
 	// Execute batches concurrently per server
 	var wg sync.WaitGroup
-	errChan := make(chan error, len(serverBatches))
-
 	for _, b := range serverBatches {
 		wg.Go(func() {
 			bctx, op := c.config.Observer.StartOp(ctx, OpInfo{Op: OpBatch, Address: b.serverAddr, Requests: len(b.reqs)})
@@ -418,8 +434,8 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			// Get pool for this server
 			sp, err := c.getPoolForServer(b.serverAddr)
 			if err != nil {
-				observedErr = err
-				errChan <- err
+				b.err = &OpError{Op: OpBatch, Address: b.serverAddr, Err: err}
+				observedErr = b.err
 				return
 			}
 
@@ -427,7 +443,7 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			responses, err := sp.ExecuteBatch(bctx, b.reqs)
 			observedErr = observedBatchError(responses, err)
 			if err != nil {
-				errChan <- err
+				b.err = err
 				return
 			}
 
@@ -435,12 +451,12 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			// this is a defensive check so a bug can never surface as nil
 			// responses to the caller.
 			if len(responses) != len(b.indices) {
-				observedErr = &OpError{
+				b.err = &OpError{
 					Op:      OpBatch,
 					Address: b.serverAddr,
 					Err:     fmt.Errorf("received %d responses for %d requests", len(responses), len(b.indices)),
 				}
-				errChan <- observedErr
+				observedErr = b.err
 				return
 			}
 
@@ -449,16 +465,28 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			}
 		})
 	}
-
 	wg.Wait()
-	close(errChan)
 
-	// Check for errors
-	if err := <-errChan; err != nil {
-		return nil, err
+	var failed []*serverBatch
+	for _, b := range serverBatches {
+		if b.err != nil {
+			failed = append(failed, b)
+		}
+	}
+	if len(failed) == 0 {
+		return results, nil
 	}
 
-	return results, nil
+	// Sorted, so the joined error reads the same from one call to the next.
+	slices.SortFunc(failed, func(a, b *serverBatch) int { return strings.Compare(a.serverAddr, b.serverAddr) })
+	errs := make([]error, len(failed))
+	for i, b := range failed {
+		errs[i] = b.err
+		for _, idx := range b.indices {
+			results[idx] = &meta.Response{Error: b.err}
+		}
+	}
+	return results, errors.Join(errs...)
 }
 
 // Close closes the client and destroys all connections in all pools.
@@ -466,7 +494,9 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 // ErrClientClosed. Close stops the maintenance loop, waits for any in-flight
 // pass to finish, then blocks until in-flight operations return their
 // connections to the pools. So Close must not be called from a ResponseFunc:
-// it would wait forever for the connection that callback holds.
+// it would wait forever for the connection that callback holds. For the same
+// reason, an operation a ResponseFunc issues on the same client needs a
+// deadline: with a saturated pool it waits for the callback's connection.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		// Stop the maintenance goroutine and wait for it to exit, so no

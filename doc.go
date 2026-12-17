@@ -46,7 +46,10 @@
 // The convenience operations — [Commands.MultiGet], [Commands.MultiSet] and
 // [Commands.MultiDelete] — cover the common case. Keys are grouped by server, each group is pipelined as a single round
 // trip, groups run concurrently, and results are returned in the order the
-// keys were passed.
+// keys were passed. A failing server does not take the others' results down:
+// the results always hold one entry per key, a key without an answer has a
+// Status for which [Status.Answered] is false, and the error explains every
+// such key (see [Commands.MultiSet]).
 //
 // [Client.ExecuteBatch] pipelines an arbitrary mix of meta commands — a get, a
 // set and an increment in one round trip — by taking [meta.Request] values and
@@ -55,7 +58,9 @@
 // their values can be kept without copying. Requests with the quiet flag, mn
 // and stats are rejected: by-position matching needs exactly one single-line
 // reply per request. An ms answered with CLIENT_ERROR or ERROR ends its
-// server's batch, and the requests after it get [ErrBatchAborted].
+// server's batch, and the requests after it get [ErrBatchAborted]. A request
+// sent to a server whose batch failed gets a placeholder response whose Error
+// is that server's [OpError].
 //
 // # Circuit Breakers
 //
@@ -64,8 +69,9 @@
 // [BreakerConfig.Enabled] is set; see [BreakerConfig] for the policy and its
 // defaults.
 //
-// Only transport-level errors count as failures — dial errors, socket I/O
-// errors, and operations cut off by [Config.OperationTimeout]. A cache miss is
+// Only transport-level errors count as failures — dial errors (a dial cut
+// short by [Config.DialTimeout] included), socket I/O errors, and operations
+// cut off by [Config.OperationTimeout]. A cache miss is
 // a normal outcome. Errors the caller caused (a canceled context, an expired
 // caller deadline, a request rejected by client-side validation) say nothing
 // about server health and are not counted in either direction, so an impatient

@@ -126,7 +126,8 @@ if count.Status == memcache.StatusNotFound {
 _, _ = client.Delete(ctx, "mykey")
 
 // Batches pipeline the requests to each server concurrently and return one
-// result per key, in order. A failure on any server fails the whole batch.
+// result per key, in order. When a server fails, its keys are left unanswered
+// (Status.Answered() is false) and the others keep their results.
 _, _ = client.MultiSet(ctx, []memcache.SetItem{
     {Key: "a", Value: []byte("1")},
     {Key: "b", Value: []byte("2"), Options: memcache.StoreOptions{TTL: memcache.ExpiresIn(time.Minute)}},
@@ -174,7 +175,33 @@ keys were passed:
 
 ```go
 items, err := client.MultiGet(ctx, []string{"a", "b", "c"})
+if err != nil {
+    log.Printf("multiget: %v", err) // some or all keys got no answer
+}
+for _, item := range items { // always one entry per key
+    switch {
+    case item.Status.OK():
+        use(item.Key, item.Value)
+    case item.Status == memcache.StatusNotFound:
+        loadAndCache(item.Key) // a real miss
+    default: // no answer: server down, breaker open, error reply
+        loadWithoutCaching(item.Key)
+    }
+}
 ```
+
+One failing server does not take the others' results down. The results always
+hold one entry per key, in order; a key whose server failed, or that got an
+error reply, is left unanswered: its `Status` is the zero value, for which
+`Answered()` is false (never `StatusNotFound`). The error then explains every
+unanswered key: it joins one `*OpError` per failed server, and one per distinct
+error reply with the number of keys it concerns, so `errors.Is(err,
+memcache.ErrBreakerOpen)` and the like still work. An unanswered write may or
+may not have been applied: collect those keys for your own retry or
+invalidation rather than writing again to a server that just failed.
+`if err != nil { return err }` stays correct; it just ignores the partial
+results. A request that cannot be sent at all (an invalid key, a closed client,
+no server) leaves every key unanswered.
 
 **Batches of arbitrary operations** — `ExecuteBatch` pipelines any mix of meta
 commands, which is what the legacy protocol's `GetMulti` cannot express. Build
@@ -185,14 +212,16 @@ reqs := []*meta.Request{
     meta.NewRequest(meta.CmdGet, "profile:42", nil).AddReturnValue().AddReturnCAS(),
     meta.NewRequest(meta.CmdSet, "session:42", []byte("live")).AddTTL(300),
     meta.NewRequest(meta.CmdArithmetic, "hits:42", nil).
-        AddModeIncrement().AddDelta(1).AddInitialValue(0).AddVivify(3600).AddReturnValue(),
+        AddModeIncrement().AddDelta(1).AddInitialValue(1).AddVivify(3600).AddReturnValue(),
 }
 resps, err := client.ExecuteBatch(ctx, reqs) // resps[i] answers reqs[i]
 ```
 
 `ExecuteBatch` responses are owned by the caller, so their values can be kept
 without copying. Quiet requests are rejected: they suppress responses, which
-would break the by-position matching.
+would break the by-position matching. When some servers fail, `ExecuteBatch`
+still returns one response per request, and each request sent to a failed
+server gets a placeholder whose `Error` is that server's `*OpError`.
 
 `OperationTimeout` bounds each response read, not the whole batch, so pass a
 context with a deadline to cap the total.
@@ -221,15 +250,16 @@ Breaker: memcache.BreakerConfig{
     TripFailureRatio: 0.6,              // trip when 60% of recent operations failed
     TripWindow:       10 * time.Second, // "recent" means the last 10s
     OpenDuration:     5 * time.Second,  // fail fast for 5s, then probe the server
-    OnStateChange: func(server, from, to string) {
+    OnStateChange: func(server string, from, to memcache.BreakerState) {
         log.Printf("breaker %s: %s -> %s", server, from, to)
     },
 },
 ```
 
-Only transport-level errors count as failures (dial errors, socket I/O errors,
-operation timeouts); cache misses and caller-caused errors (canceled contexts,
-invalid keys) do not.
+Only transport-level errors count as failures (dial errors, dials cut short by
+`DialTimeout`, socket I/O errors, operation timeouts); cache misses and
+caller-caused errors (canceled contexts, expired caller deadlines, invalid
+keys) do not.
 
 > **Give callers a budget looser than `OperationTimeout`.** A timeout counts
 > against the server only when `OperationTimeout` is the binding deadline. If
@@ -305,8 +335,9 @@ metrics without coupling the core to any telemetry backend. It is off by default
 and has no impact when unset. `StartOp` returns a context (so a span propagates
 to nested work) and an `ActiveOp`; the client calls `ActiveOp.End` once with the
 outcome and any error — the same `tracer.Start` → `span.End` shape OpenTelemetry
-uses. Keys are never passed to telemetry by the shipped adapter — only counts —
-matching the client's policy of keeping keys out of errors.
+uses. The Observer receives each operation's key (`OpInfo.Key`); the shipped
+adapter leaves it out of spans unless you opt in (see below), as the client
+keeps keys out of error messages.
 
 The operation is named, not coded: `OpInfo.Op` is `"get"`, `"touch"`, `"add"`,
 … (the `Op*` constants), never the `mg`/`ms` command that carries it, and the
@@ -405,6 +436,18 @@ The client guards against those it can see; the rest need the upgrade:
 | The key returned for a base64-key request is raw for an item the request created (`N`) | ≤ 1.6.45 | Rejects the reply and closes the connection. |
 | A flag sent without its token is read past the end of the line | ≤ 1.6.44 | Rejects such a flag before sending. |
 | `incr` on a value of spaces can return digits of a deleted value | ≤ 1.6.45 | Cannot detect it. |
+
+## Limitations
+
+- **No failover.** A key belongs to one server. When that server is down, its
+  operations fail; they are not sent to another server. Its keys move only when
+  the server leaves the `Servers` list.
+- **TCP only.** The client dials `tcp`; there is no built-in Unix socket
+  support. A `Config.Dialer` that ignores the network argument and dials `unix`
+  does work.
+- **No authentication.** Neither SASL nor memcached's text-protocol
+  authentication (`-Y`) is implemented. TLS, including client certificates, is
+  configured through `Config.Dialer`.
 
 ## License
 

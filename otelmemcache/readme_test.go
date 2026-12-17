@@ -54,6 +54,9 @@ var (
 
 func TestReadmeSnippetsCompile(t *testing.T) {
 	readme, err := os.ReadFile("../README.md")
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("README.md is not part of the otelmemcache module zip")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

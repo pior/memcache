@@ -185,7 +185,7 @@ reqs := []*meta.Request{
     meta.NewRequest(meta.CmdGet, "profile:42", nil).AddReturnValue().AddReturnCAS(),
     meta.NewRequest(meta.CmdSet, "session:42", []byte("live")).AddTTL(300),
     meta.NewRequest(meta.CmdArithmetic, "hits:42", nil).
-        AddModeIncrement().AddDelta(1).AddInitialValue(0).AddVivify(3600).AddReturnValue(),
+        AddModeIncrement().AddDelta(1).AddInitialValue(1).AddVivify(3600).AddReturnValue(),
 }
 resps, err := client.ExecuteBatch(ctx, reqs) // resps[i] answers reqs[i]
 ```

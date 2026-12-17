@@ -13,8 +13,8 @@ The server process follows these behaviours, read from memcached 1.6.39
 
 | # | Behaviour | Status | Modelled |
 |---|-----------|--------|----------|
-| S1 | One reply line per request, plus a data block for `VA`. | source | yes |
-| S2 | `q` suppresses only the nominal status: mg `EN`, ms `HD`, md `HD`, ma success. Never an error: every error path goes through `out_errstring`, which clears `noreply`, and `noreply` is reset before each command. | source | yes (no ma) |
+| S1 | One reply line per request, plus a data block for `VA`. The return code is any one `doc/protocol.txt` lists for the command and its flags: mg `VA`/`EN`, and `HD` with `C` and `v` when the CAS matches (1.6.40+); ms `HD`/`NS`/`EX`/`NF`; md `HD`/`NF`/`EX`; ma `VA`/`NF`/`NS`/`EX` with `v`. | protocol.txt; mg `C` observed on 1.6.39, 1.6.40, 1.6.47 | yes |
+| S2 | `q` suppresses only the nominal status: mg `EN`, ms `HD`, md `HD`, ma success. Never an error: every error path goes through `out_errstring`, which clears `noreply`, and `noreply` is reset before each command. | source | yes (no quiet ma) |
 | S3 | Every error is exactly one line (`CLIENT_ERROR …`, `SERVER_ERROR …`, `ERROR`). | source | yes |
 | S4 | An ms error found after its tokens are parsed swallows the data block: the stream stays in sync ("object too large", "out of memory storing object"). | source | yes (`SERVER_ERROR`) |
 | S5 | Up to 1.6.39, an ms error found earlier (key over 250 bytes, missing or bad size, more than 20 tokens) does **not** swallow the data block: memcached runs the value as command lines, producing replies to no request. The client rejects all of these but the token count. 1.6.40 swallows the data for a long key or too many tokens; a missing or bad size still runs the value until 1.6.46, which closes the connection instead. | source; observed on 1.6.39 and 1.6.40–1.6.45 | yes (`too_many`) |
@@ -37,6 +37,31 @@ against older servers too.
   unflushed, in flight or unread. A server-side close is allowed: the next
   operation gets EOF and destroys the connection.
 - `BatchBound`: a batch never holds more replies than it sent requests.
+
+These three only check that nothing wrong gets through. The next two check
+that the guards do not throw away what is right: both bugs fixed in #196 and
+#200 were of that kind, and A1–A3 could not see them.
+
+- `NoFalseReject`: on a stream in step, a reply the protocol allows for the
+  request never becomes a parse error. The server answers from `Produces`,
+  written from `doc/protocol.txt`; the client checks against `Allowed`,
+  written from `meta.statusAllowed`. Neither is copied from the other: a code
+  in the first and not the second is a good reply thrown away. "In step"
+  means every reply read was produced for the request it was matched to and
+  nothing followed the last one.
+- `ErrorKept`: when the server answers a request with an error that closes
+  the connection, the caller gets that error, not a parse error, unless a
+  reply was cut short. An error that keeps the connection and is followed by
+  stray bytes does become a parse error: that is what closes the connection.
+
+Each is caught by its mutant: `mg_cas_rejects_hd` (`HD` refused for an mg
+with `C` and `v`, before #200) breaks `NoFalseReject`, and
+`drain_hides_error` (`checkDrained` run after a `CLIENT_ERROR` followed by
+the value's `ERROR`, before the #196 review fix) breaks `ErrorKept`.
+`ErrorKept` also catches `read_past_ms_error`: before F5, the `ms`'s
+`CLIENT_ERROR` ended up as a parse error. Its two cfgs leave `ErrorKept` out
+so that they still show the guards they were written for
+(`NoMisattribution`, and `ReleasedIsClean` for `parse_error_reusable`).
 
 ## What it found
 

@@ -3,26 +3,32 @@ package testutils
 import (
 	"bytes"
 	"net"
-	"strings"
 	"time"
 )
 
-// ConnectionMock is a mock implementation of net.Conn for testing
+// ConnectionMock is a mock implementation of net.Conn for testing.
+//
+// Each argument of NewConnectionMock is one reply. A read gets the next one
+// only once the previous one was read in full, as from a server that answers
+// one request at a time: a read never returns two replies at once, so bytes
+// left in the client's buffer after a reply mean it is out of step, not that
+// the mock delivered the next operation's reply early. An argument may hold
+// several replies when a test needs them to arrive together.
 type ConnectionMock struct {
-	readBuf      *bytes.Buffer
-	writeBuf     *bytes.Buffer
-	responseData string // Store original response data for cycling
-	cycling      bool   // Enable automatic response cycling for benchmarks
+	readBuf   *bytes.Buffer
+	writeBuf  *bytes.Buffer
+	responses []string // every reply, in order
+	next      int      // index in responses of the next reply to read
+	cycling   bool     // Enable automatic response cycling for benchmarks
 }
 
-// NewConnectionMock creates a new mock connection with pre-configured response data
-func NewConnectionMock(responseData ...string) *ConnectionMock {
-	data := strings.Join(responseData, "")
+// NewConnectionMock creates a mock connection that answers each operation with
+// the next of responses (see ConnectionMock).
+func NewConnectionMock(responses ...string) *ConnectionMock {
 	return &ConnectionMock{
-		readBuf:      bytes.NewBufferString(data),
-		writeBuf:     &bytes.Buffer{},
-		responseData: data,
-		cycling:      false,
+		readBuf:   &bytes.Buffer{},
+		writeBuf:  &bytes.Buffer{},
+		responses: responses,
 	}
 }
 
@@ -32,14 +38,20 @@ func (m *ConnectionMock) EnableCycling() {
 	m.cycling = true
 }
 
+// Read returns bytes of the current reply, moving to the next one when the
+// current one is used up. With cycling, the replies start over after the last.
 func (m *ConnectionMock) Read(b []byte) (n int, err error) {
-	n, err = m.readBuf.Read(b)
-	// If cycling is enabled and buffer is exhausted, reset it for the next iteration
-	if m.cycling && m.readBuf.Len() == 0 && m.responseData != "" {
-		m.readBuf.Reset()
-		m.readBuf.WriteString(m.responseData)
+	if m.readBuf.Len() == 0 {
+		if m.cycling && m.next == len(m.responses) {
+			m.next = 0
+		}
+		if m.next < len(m.responses) {
+			m.readBuf.Reset()
+			m.readBuf.WriteString(m.responses[m.next])
+			m.next++
+		}
 	}
-	return n, err
+	return m.readBuf.Read(b)
 }
 
 func (m *ConnectionMock) Write(b []byte) (n int, err error) {

@@ -151,7 +151,31 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
 		return err
 	}
+	// A reply whose error closes the connection may be followed by the
+	// server's answer to the rest of the request: memcached 1.6.39 and earlier
+	// follow the CLIENT_ERROR for an ms with too many flags with an ERROR for
+	// its value line. The connection is destroyed anyway, so those bytes are
+	// not a desync, and the caller must see the server's error.
+	if !meta.ShouldCloseConnection(c.response.Error) {
+		if err := c.checkDrained(); err != nil {
+			return err
+		}
+	}
 	fn(&c.response)
+	return nil
+}
+
+// checkDrained fails when bytes already sit in the read buffer after the reply
+// an operation waited for. memcached sends nothing unasked, so they mean the
+// stream is out of step: a reply split in two (such as a raw key with a CRLF,
+// from memcached before 1.6.46), or one the server or a proxy added. The bytes
+// would otherwise be read as the reply to the next operation on the
+// connection. This only sees bytes that arrived with the reply; later ones go
+// unnoticed until the next read.
+func (c *Connection) checkDrained() error {
+	if n := c.Reader.Buffered(); n > 0 {
+		return &meta.ParseError{Message: fmt.Sprintf("%d bytes left after the reply: the connection is out of step", n)}
+	}
 	return nil
 }
 
@@ -267,6 +291,15 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		}
 	}
 
+	// As in execute, bytes left behind only matter on a connection that goes
+	// back to the pool: a reply with a closing error gets it destroyed, and
+	// an aborted batch leaves the rest of the stream unread on purpose.
+	if !slices.ContainsFunc(responses, closesConnection) {
+		if err := c.checkDrained(); err != nil {
+			return responses, err
+		}
+	}
+
 	if len(responses) != len(reqs) {
 		return responses, &meta.ParseError{
 			Message: fmt.Sprintf("received %d responses for %d requests in batch", len(responses), len(reqs)),
@@ -299,6 +332,10 @@ func abortsBatch(req *meta.Request, resp *meta.Response) bool {
 	}
 	_, ok := errors.AsType[*meta.GenericError](resp.Error)
 	return ok
+}
+
+func closesConnection(resp *meta.Response) bool {
+	return meta.ShouldCloseConnection(resp.Error)
 }
 
 // ExecuteStats implements the StatsExecutor interface.
@@ -341,6 +378,9 @@ func (c *Connection) ExecuteStats(ctx context.Context, args ...string) (map[stri
 	stats, err := meta.ReadStatsResponse(c.Reader)
 	if err != nil {
 		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
+	}
+	if err := c.checkDrained(); err != nil {
+		return nil, err
 	}
 
 	return stats, nil

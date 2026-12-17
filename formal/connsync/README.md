@@ -69,7 +69,7 @@ batch before the marker, so a closing reply followed by bytes after the `MN`
 never occurs. Seeding the bug in the batch path alone passes the model;
 `drain_hides_error` is caught through the single path. The Go test
 `TestConnection_RejectsBytesLeftAfterReply` ("not after a batch reply that
-closes the connection") covers the batch path. Extending the model would
+closes the connection") and the replay below cover the batch path. Extending the model would
 need a `CLIENT_ERROR` for another command followed by stray bytes, which no
 request the client accepts produces (S9's NUL key is rejected).
 
@@ -107,3 +107,30 @@ It is skipped when a reply's error closes the connection anyway: memcached
 1.6.39 and earlier follow the `CLIENT_ERROR` for an `ms` with too many flags
 with an `ERROR` for its value line, and the caller must see the
 `CLIENT_ERROR`, not a parse error.
+
+## Replay in Go
+
+`TestConnSyncReplay` (`connsync_replay_test.go`, part of the normal
+`go test`) keeps the model and the code from drifting apart. It does not read
+TLC traces: it enumerates the model's request shapes and the server
+behaviours above in Go, with three ways for the replies to arrive (each in its
+own read, all together, or together and followed by a stray reply), and runs
+each operation, then a probe (an `mg` or the maintenance Ping), on a real
+`ServerPool`. The server is scripted on `net.Pipe`, one write per arrival,
+inside `testing/synctest`; every reply carries the id of its request. The
+replay checks the five properties under the names used here, and its legal
+return codes come from `doc/protocol.txt`, as `Produces` does.
+
+It goes past the model in one place: a `CLIENT_ERROR` to an `mg`, `md` or
+`ma`, with the stray reply, reaches the batch half of the `checkDrained`
+exemption. Seeding the bug there alone fails the replay on `ErrorKept`. It
+leaves out the `Commands` layer, which only
+filters what `ServerPool.ExecuteBatch` returns, and the on-acquire probe:
+`netconn.CheckIdle` sees nothing on `net.Pipe`, so its loopback tests stay
+separate.
+
+Each mutant above, carried to the Go code by hand, fails the replay; a new
+mutant should be tried on both. `no_batch_bound` (with `read_past_ms_error`,
+as here) shows only in the number of replies a batch reads: the count check
+after the loop backs up the bound, and `ServerPool` drops the responses of a
+failed batch.

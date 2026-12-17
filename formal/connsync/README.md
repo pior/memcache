@@ -115,19 +115,23 @@ with an `ERROR` for its value line, and the caller must see the
 
 `Commands.executeBatch` keeps a batch's replies by position, as
 `Client.ExecuteBatch` callers get them: an error reply leaves only its own
-request unanswered. A batch that fails hands over nothing, because its
-replies may belong to other requests. The `keep_on_parse_error` mutant
-(`Connection.ExecuteBatch` returning the replies it read along with its
-error, as before partial batch results) breaks `NoMisattribution`, through
-S12: in a batch, the rest of a split key is taken for the next request's
-reply.
+request unanswered. A server's batch that fails hands over nothing, because
+its replies may belong to other requests. The `keep_on_parse_error` mutant
+seeds the opposite choice, per-server salvage (keeping the replies a failed
+server batch read), and breaks `NoMisattribution` through S12: in a batch,
+the rest of a split key is taken for the next request's reply.
 
-The mutant is caught through `ExecuteBatch` callers only. Restricted to the
-`commands_batch` layer, it passes: the commands `MultiGet`, `MultiSet` and
-`MultiDelete` send never put the stream out of step in the modelled
-behaviours, so the guard there backs up behaviours the model leaves out (a
-proxy adding a reply, for example). The Go test
-`TestCommands_OverConnection_OutOfStepBatchAnswersNothing` covers it.
+No modelled layer ever delivered such replies before: `execBatchDirect`
+already returned nil on error. The bug fixed with partial batch results,
+`Connection.ExecuteBatch` returning its replies along with an error to
+`Commands` over a bare `Connection`, is outside the model (it has no
+bare-Connection layer) and is covered by the Go test
+`TestCommands_OverConnection_OutOfStepBatchAnswersNothing` only.
+
+Restricted to the `commands_batch` layer, `keep_on_parse_error` passes: the
+requests `MultiGet`, `MultiSet` and `MultiDelete` send never put the stream
+out of step in the modelled behaviours. The mutant is caught through
+`ExecuteBatch` callers.
 
 `accept_raw_key` (the #195 check removed) is caught by `ReleasedIsClean`: a
 single `mg` accepts the first half of a split reply and releases the

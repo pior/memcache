@@ -68,9 +68,9 @@
 (*                           review fix                                    *)
 (*   "mg_cas_rejects_hd"     an mg with C and v does not accept HD, as     *)
 (*                           before #200                                   *)
-(*   "keep_on_parse_error"   a batch that fails still hands over the       *)
-(*                           replies it read, as Connection.ExecuteBatch   *)
-(*                           did before partial batch results              *)
+(*   "keep_on_parse_error"   a server's batch that fails still hands over  *)
+(*                           the replies it read: per-server salvage, the  *)
+(*                           choice partial batch results did not make     *)
 (*   "accept_raw_key"        a raw key returned for a base64-key request   *)
 (*                           is accepted, as before #195                   *)
 (***************************************************************************)
@@ -340,7 +340,7 @@ Loop:
                 \* the reply are out of step.
                 skew := Skewed(r, 1, reqs) \/ (arrived /\ s2c # <<>>);
                 cut := r.st = "TRUNC";
-                closingErr := ClosingErrorFor(r, reqs) /\ ~Skewed(r, 1, reqs);
+                closingErr := ClosingErrorFor(r, reqs);
                 if r.st = "TRUNC" then
                     err := "parse";
                 elsif r.st \in Errors then
@@ -479,8 +479,8 @@ Loop:
 
     \* ---- execRequestDirect / execBatchDirect: release or destroy ------
     Finish:
-        \* A failed batch hands over nothing: its replies may belong to
-        \* other requests.
+        \* A failed server batch hands over nothing (no per-server
+        \* salvage): its replies may belong to other requests.
         if Seeded("keep_on_parse_error") /\ layer # "single" /\ err # "none" then
             delivered := delivered \cup
                 {[req |-> reqs[k].id, rep |-> resps[k]] :
@@ -671,7 +671,7 @@ SRead == /\ pc["client"] = "SRead"
                       /\ s2c' = Tail(s2c)
                       /\ skew' = (Skewed(r, 1, reqs) \/ (arrived /\ s2c' # <<>>))
                       /\ cut' = (r.st = "TRUNC")
-                      /\ closingErr' = (ClosingErrorFor(r, reqs) /\ ~Skewed(r, 1, reqs))
+                      /\ closingErr' = ClosingErrorFor(r, reqs)
                       /\ IF r.st = "TRUNC"
                             THEN /\ err' = "parse"
                                  /\ UNCHANGED delivered
@@ -921,9 +921,11 @@ BatchBound == Len(resps) <= Len(reqs)
 NoFalseReject == pc["client"] = "Finish" /\ err = "parse" => skew \/ cut
 
 \* A5: when the server answers a request with an error that closes the
-\* connection, the caller gets that error, not a parse error, unless a reply
-\* was cut short. (An error that keeps the connection, followed by stray
-\* bytes, does become a parse error: it is what closes the connection.)
+\* connection, and the stream was in step up to that reply, the caller gets
+\* that error, not a parse error, unless a reply was cut short. An error reply
+\* read after the stream went out of step is not known to be the request's
+\* own. (An error that keeps the connection, followed by stray bytes, does
+\* become a parse error: it is what closes the connection.)
 ErrorKept == pc["client"] = "Finish" /\ err = "parse" /\ closingErr => cut
 
 =============================================================================

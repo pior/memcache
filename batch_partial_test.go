@@ -94,6 +94,32 @@ func TestCommands_BatchExecutorContract(t *testing.T) {
 		assert.Equal(t, errDown, err)
 	})
 
+	t.Run("a nil entry with the executor's error adds nothing", func(t *testing.T) {
+		cmds := NewCommands(batchExecutor(func([]*meta.Request) ([]*meta.Response, error) {
+			return []*meta.Response{{Status: meta.StatusEN}, nil}, errDown
+		}))
+
+		items, err := cmds.MultiGet(t.Context(), keys)
+		assert.Equal(t, "k1=NotFound k2=-", describeItems(items))
+		assert.Equal(t, errDown, err, "the executor's error explains the nil entry")
+	})
+
+	// The message names no key, so a misbehaving executor gives one line
+	// however many keys it answered wrongly.
+	t.Run("unexpected statuses make one error", func(t *testing.T) {
+		cmds := NewCommands(batchExecutor(func(reqs []*meta.Request) ([]*meta.Response, error) {
+			resps := make([]*meta.Response, len(reqs))
+			for i := range resps {
+				resps[i] = &meta.Response{Status: meta.StatusHD}
+			}
+			return resps, nil
+		}))
+
+		items, err := cmds.MultiGet(t.Context(), []string{"k1", "k2", "k3"})
+		assert.Equal(t, "k1=- k2=- k3=-", describeItems(items))
+		assert.EqualError(t, err, "memcache: get: unexpected response status: HD (3 keys)")
+	})
+
 	t.Run("a nil entry is no answer", func(t *testing.T) {
 		cmds := NewCommands(batchExecutor(func([]*meta.Request) ([]*meta.Response, error) {
 			return []*meta.Response{{Status: meta.StatusEN}, nil}, nil

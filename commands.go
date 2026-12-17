@@ -131,7 +131,9 @@ func readItem(key string, resp *meta.Response, value []byte) (Item, error) {
 		return item, nil
 	}
 	if !resp.HasValue() {
-		return Item{}, fmt.Errorf("unexpected response status for key %s: %s", key, resp.Status)
+		// No key in the message: errors stay free of keys (see OpError.Key),
+		// and a batch groups identical messages.
+		return Item{}, fmt.Errorf("unexpected response status: %s", resp.Status)
 	}
 	item.Value = value
 	item.Status = StatusApplied
@@ -442,7 +444,7 @@ func (c *Commands) MultiGet(ctx context.Context, keys []string, opts ...GetOptio
 	items := make([]Item, len(keys))
 	for i, key := range keys {
 		items[i].Key = key
-		resp := answer(responses, i)
+		resp := responses[i]
 		if resp == nil {
 			continue
 		}
@@ -487,7 +489,7 @@ func (c *Commands) MultiSet(ctx context.Context, items []SetItem) ([]StoreResult
 
 	results := make([]StoreResult, len(items))
 	for i := range items {
-		resp := answer(responses, i)
+		resp := responses[i]
 		if resp == nil {
 			continue
 		}
@@ -523,7 +525,7 @@ func (c *Commands) MultiDelete(ctx context.Context, keys []string) ([]Status, er
 
 	statuses := make([]Status, len(keys))
 	for i := range keys {
-		resp := answer(responses, i)
+		resp := responses[i]
 		if resp == nil {
 			continue
 		}
@@ -538,9 +540,8 @@ func (c *Commands) MultiDelete(ctx context.Context, keys []string) ([]Status, er
 }
 
 // executeBatch runs the pipeline and returns, for each request, the reply it
-// got or nil, with the errors that explain every nil. responses is nil when
-// no request got an answer: the executor returned an error with a nil or
-// short slice (see the Executor contract).
+// got or nil, with the errors that explain every nil. Every entry is nil when
+// the executor returned a nil or short slice (see the Executor contract).
 func (c *Commands) executeBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, batchErrors) {
 	responses, err := c.executor.ExecuteBatch(ctx, reqs)
 	errs := batchErrors{failure: err}
@@ -548,12 +549,16 @@ func (c *Commands) executeBatch(ctx context.Context, reqs []*meta.Request) ([]*m
 		if err == nil {
 			errs.failure = fmt.Errorf("memcache: got %d responses for %d requests", len(responses), len(reqs))
 		}
-		return nil, errs
+		return make([]*meta.Response, len(reqs)), errs
 	}
 	for i, resp := range responses {
 		switch {
 		case resp == nil:
-			errs.add(reqs[i], errors.New("memcache: no response from the executor"))
+			// With an error, the executor's error explains it (the
+			// Executor contract); without one, nothing does.
+			if err == nil {
+				errs.add(reqs[i], errors.New("memcache: no response from the executor"))
+			}
 		case resp.Error == nil:
 			continue
 		case err != nil && errors.Is(err, resp.Error):
@@ -566,14 +571,6 @@ func (c *Commands) executeBatch(ctx context.Context, reqs []*meta.Request) ([]*m
 	return responses, errs
 }
 
-// answer returns the reply request i got, or nil.
-func answer(responses []*meta.Response, i int) *meta.Response {
-	if responses == nil {
-		return nil
-	}
-	return responses[i]
-}
-
 // batchErrors collects why requests of a batch got no answer: the executor's
 // error, and the errors of single requests grouped by operation and message,
 // so a server out of memory turns a 1000-key MultiSet into one line, not
@@ -584,21 +581,21 @@ type batchErrors struct {
 }
 
 type batchErrorGroup struct {
-	op, key string
-	err     error
-	keys    int
+	op, msg, key string
+	err          error
+	keys         int
 }
 
 func (b *batchErrors) add(req *meta.Request, err error) {
 	op, msg := opName(req), err.Error()
 	for i := range b.groups {
-		if g := &b.groups[i]; g.op == op && g.err.Error() == msg {
+		if g := &b.groups[i]; g.op == op && g.msg == msg {
 			g.keys++
 			g.key = ""
 			return
 		}
 	}
-	b.groups = append(b.groups, batchErrorGroup{op: op, key: req.Key, err: err, keys: 1})
+	b.groups = append(b.groups, batchErrorGroup{op: op, msg: msg, key: req.Key, err: err, keys: 1})
 }
 
 // err returns nil when every request got an answer, the executor's error

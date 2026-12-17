@@ -60,6 +60,21 @@ Two modules are published, in lockstep:
 - An `mg` with `C` and `v` accepts `HD`, memcached's answer when the CAS
   matches (#200).
 - Every operation issued after `Client.Close` returns `ErrClientClosed` (#198).
+- A batch keeps the results it did get when some of its servers fail.
+  `MultiGet`, `MultiSet` and `MultiDelete` return one entry per key, in input
+  order, whatever the error; `Status.Answered()` tells a key that got no answer
+  from a miss. `Client.ExecuteBatch` returns one response per request once
+  routed. The error joins one `*OpError` per failed server (#204).
+- A dial cut short by `DialTimeout` (or the `Dialer`'s own timeout) counts as a
+  breaker failure and fails with `os.ErrDeadlineExceeded`, so a host that drops
+  packets opens its breaker. `context.DeadlineExceeded` means the caller's own
+  deadline expired (#202).
+- The breaker judges only the exchange with the server: a `ResponseFunc` that
+  panics or calls `runtime.Goexit` no longer counts against a healthy server or
+  loses the half-open probe. A request the client rejects itself never dials
+  (#205).
+- The README lists the client's limitations: no failover, TCP unless a custom
+  `Dialer` does otherwise, and no authentication (#207).
 - The README recommends memcached 1.6.46 or later, and lists the server bugs
   the client meets and how it handles each one (#197).
 

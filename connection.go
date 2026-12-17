@@ -127,29 +127,42 @@ func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn Response
 }
 
 func (c *Connection) execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
+	resp, err := c.roundTrip(ctx, req)
+	if err != nil {
+		return err
+	}
+	fn(resp)
+	return nil
+}
+
+// roundTrip sends req and reads its reply, as Execute does but without calling
+// a ResponseFunc and without the checkExecutable gate. The response returned is
+// the connection's own storage: it stays valid until the next operation on the
+// connection.
+func (c *Connection) roundTrip(ctx context.Context, req *meta.Request) (*meta.Response, error) {
 	// Set deadline from context or default timeout
 	deadline, err := c.setDeadline(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Clear deadline when done to avoid stale deadlines when connection is reused from pool
 	defer c.conn.SetDeadline(time.Time{})
 
 	// Write request to buffered writer
 	if err := meta.WriteRequest(c.Writer, req); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 
 	// Flush the buffered writer
 	if err := c.Writer.Flush(); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 
 	if err := meta.ReadResponse(c.Reader, &c.response); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
-		return err
+		return nil, err
 	}
 	// A reply whose error closes the connection may be followed by the
 	// server's answer to the rest of the request: memcached 1.6.39 and earlier
@@ -158,11 +171,10 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 	// not a desync, and the caller must see the server's error.
 	if !meta.ShouldCloseConnection(c.response.Error) {
 		if err := c.checkDrained(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	fn(&c.response)
-	return nil
+	return &c.response, nil
 }
 
 // checkDrained fails when bytes already sit in the read buffer after the reply

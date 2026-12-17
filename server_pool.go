@@ -207,7 +207,12 @@ func (sp *ServerPool) Metrics() PoolMetrics {
 // It handles acquiring a connection, sending the request, calling fn with the
 // response while the connection is still checked out, and releasing/destroying the
 // connection based on error conditions.
-// The request is wrapped with the server's circuit breaker.
+//
+// The server's circuit breaker covers the exchange with the server only: a
+// reply received is a success, whatever fn then does with it. fn runs once the
+// breaker has recorded the outcome, so a fn that panics or calls
+// runtime.Goexit says nothing about the server; the connection is then
+// destroyed and the panic propagates.
 //
 // Execution failures are returned as *OpError carrying the operation, key, and
 // server address. Protocol errors carried by the response (resp.Error) are not
@@ -216,20 +221,73 @@ func (sp *ServerPool) Metrics() PoolMetrics {
 // failure (a *meta.ParseError, see Connection.Execute): the connection is
 // destroyed and fn is not called.
 func (sp *ServerPool) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
-	if sp.breaker == nil {
-		return sp.execRequestDirect(ctx, req, fn)
+	// A request the client rejects itself says nothing about the server: it
+	// is refused before a connection is acquired and outside the breaker, so
+	// it neither dials nor takes a half-open probe slot.
+	if err := checkExecutable(req); err != nil {
+		return sp.wrapErr(opName(req), req.Key, err)
 	}
 
-	_, err := sp.breaker.Execute(func() (bool, error) {
-		err := sp.execRequestDirect(ctx, req, fn)
-		return err == nil, err
-	})
+	// resource is the connection exchange checked out. It goes back to the
+	// pool only after fn has run, so the response buffers cannot be reused by
+	// another operation while fn reads them. reusable stays false on any
+	// abnormal exit (a panic, or fn calling runtime.Goexit): the connection is
+	// then destroyed rather than leaking the pool slot.
+	var resource poolResource
+	reusable := false
+	defer func() {
+		switch {
+		case resource == nil:
+		case reusable:
+			sp.release(resource)
+		default:
+			resource.Destroy()
+		}
+	}()
+
+	resp, err := sp.exchange(ctx, req, &resource)
 	if err != nil {
-		// Errors from execRequestDirect are already wrapped; breaker
-		// rejections surface as ErrBreakerOpen and get wrapped here.
+		reusable = !meta.ShouldCloseConnection(err)
+		// Breaker rejections surface as ErrBreakerOpen.
 		return sp.wrapErr(opName(req), req.Key, mapBreakerRejection(err))
 	}
+
+	// Some protocol errors carried by the reply (e.g. CLIENT_ERROR) corrupt
+	// the protocol state.
+	closing := meta.ShouldCloseConnection(resp.Error)
+	fn(resp)
+	reusable = !closing
 	return nil
+}
+
+// exchange checks out a connection into *resource, sends req and reads its
+// reply, through the circuit breaker when there is one.
+func (sp *ServerPool) exchange(ctx context.Context, req *meta.Request, resource *poolResource) (*meta.Response, error) {
+	if sp.breaker == nil {
+		return sp.roundTrip(ctx, req, resource)
+	}
+
+	var resp *meta.Response
+	_, err := sp.breaker.Execute(func() (bool, error) {
+		var err error
+		resp, err = sp.roundTrip(ctx, req, resource)
+		return err == nil, err
+	})
+	return resp, err
+}
+
+// roundTrip checks out a connection into *resource, then sends req and reads
+// its reply on it. The connection is stored before anything else can fail, so
+// the caller always gets it back to release or destroy.
+func (sp *ServerPool) roundTrip(ctx context.Context, req *meta.Request, resource *poolResource) (*meta.Response, error) {
+	res, err := sp.acquireHealthy(ctx)
+	if err != nil {
+		// The prefix distinguishes a failure to get a connection (pool
+		// saturation, dial) from an I/O failure on the wire.
+		return nil, fmt.Errorf("acquire: %w", err)
+	}
+	*resource = res
+	return res.Value().roundTrip(ctx, req)
 }
 
 // wrapErr wraps an error with operation and server context, unless it
@@ -239,53 +297,6 @@ func (sp *ServerPool) wrapErr(op, key string, err error) error {
 		return err
 	}
 	return &OpError{Op: op, Key: key, Address: sp.addr, Err: err}
-}
-
-// execRequestDirect performs the actual request execution without circuit breaker.
-// The connection is released (or destroyed) only after fn has run, so the
-// response buffers cannot be reused by another operation while fn reads them.
-// Execution failures are returned wrapped in *OpError.
-func (sp *ServerPool) execRequestDirect(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
-	op := opName(req)
-
-	resource, err := sp.acquireHealthy(ctx)
-	if err != nil {
-		// The prefix distinguishes a failure to get a connection (pool
-		// saturation, dial) from an I/O failure on the wire.
-		return sp.wrapErr(op, req.Key, fmt.Errorf("acquire: %w", err))
-	}
-
-	// connErr is what decides whether the connection can be reused: the
-	// transport error if there was one, else the protocol error carried by
-	// the response (some, e.g. CLIENT_ERROR, corrupt the protocol state).
-	// nil means reusable. finished stays false only if fn panics: the
-	// connection is then destroyed rather than leaking the pool slot, and
-	// the panic propagates.
-	var connErr error
-	finished := false
-	defer func() {
-		if !finished || meta.ShouldCloseConnection(connErr) {
-			resource.Destroy()
-			return
-		}
-		sp.release(resource)
-	}()
-
-	var respErr error
-	err = resource.Value().Execute(ctx, req, func(resp *meta.Response) {
-		respErr = resp.Error
-		fn(resp)
-	})
-	connErr = err
-	if err == nil {
-		connErr = respErr
-	}
-	finished = true
-
-	if err != nil {
-		return sp.wrapErr(op, req.Key, err)
-	}
-	return nil
 }
 
 // ExecuteBatch executes multiple requests in a pipeline using the NoOp marker strategy.

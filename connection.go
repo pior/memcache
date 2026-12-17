@@ -123,33 +123,42 @@ func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn Response
 	if err := checkExecutable(req); err != nil {
 		return err
 	}
-	return c.execute(ctx, req, fn)
+	resp, err := c.roundTrip(ctx, req)
+	if err != nil {
+		return err
+	}
+	fn(resp)
+	return nil
 }
 
-func (c *Connection) execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
+// roundTrip sends req and reads its reply, as Execute does but without calling
+// a ResponseFunc and without the checkExecutable gate. The response returned is
+// the connection's own storage: it stays valid until the next operation on the
+// connection.
+func (c *Connection) roundTrip(ctx context.Context, req *meta.Request) (*meta.Response, error) {
 	// Set deadline from context or default timeout
 	deadline, err := c.setDeadline(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Clear deadline when done to avoid stale deadlines when connection is reused from pool
 	defer c.conn.SetDeadline(time.Time{})
 
 	// Write request to buffered writer
 	if err := meta.WriteRequest(c.Writer, req); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 
 	// Flush the buffered writer
 	if err := c.Writer.Flush(); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 
 	if err := meta.ReadResponse(c.Reader, &c.response); err != nil {
-		return netconn.AttributeIOTimeout(ctx, deadline, err)
+		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
-		return err
+		return nil, err
 	}
 	// A reply whose error closes the connection may be followed by the
 	// server's answer to the rest of the request: memcached 1.6.39 and earlier
@@ -158,11 +167,10 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 	// not a desync, and the caller must see the server's error.
 	if !meta.ShouldCloseConnection(c.response.Error) {
 		if err := c.checkDrained(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	fn(&c.response)
-	return nil
+	return &c.response, nil
 }
 
 // checkDrained fails when bytes already sit in the read buffer after the reply
@@ -294,7 +302,7 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		}
 	}
 
-	// As in execute, bytes left behind only matter on a connection that goes
+	// As in roundTrip, bytes left behind only matter on a connection that goes
 	// back to the pool: a reply with a closing error gets it destroyed, and
 	// an aborted batch leaves the rest of the stream unread on purpose.
 	if !slices.ContainsFunc(responses, closesConnection) {
@@ -393,14 +401,12 @@ func (c *Connection) ExecuteStats(ctx context.Context, args ...string) (map[stri
 // The check is bounded by the earlier of the context deadline and the
 // connection's default timeout.
 func (c *Connection) Ping(ctx context.Context) error {
-	req := meta.NewRequest(meta.CmdNoOp, "", nil)
-
-	var status meta.StatusType
-	if err := c.execute(ctx, req, func(resp *meta.Response) { status = resp.Status }); err != nil {
+	resp, err := c.roundTrip(ctx, meta.NewRequest(meta.CmdNoOp, "", nil))
+	if err != nil {
 		return err
 	}
-	if status != meta.StatusMN {
-		return fmt.Errorf("health check failed: %s", status)
+	if resp.Status != meta.StatusMN {
+		return fmt.Errorf("health check failed: %s", resp.Status)
 	}
 	return nil
 }

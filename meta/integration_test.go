@@ -601,16 +601,14 @@ func TestIntegration_ClientError(t *testing.T) {
 	}
 }
 
-// TestIntegration_InvalidFlags tests that invalid flag combinations trigger errors
+// TestIntegration_InvalidFlags tests that a flag the server rejects triggers an
+// error: the client validates the shape of a flag, not every token's meaning.
 func TestIntegration_InvalidFlags(t *testing.T) {
 	conn, r := dialMemcached(t)
 
-	// Send ms with conflicting mode flags (S and E)
-	// Note: This may not trigger CLIENT_ERROR on all memcached versions,
-	// but tests error handling robustness
+	// An ms mode token memcached does not know.
 	req := NewRequest(CmdSet, "testkey", []byte("testvalue"))
-	req.Flags.Add('S')
-	req.Flags.Add('E')
+	req.Flags.AddTokenString(FlagMode, "X")
 
 	err := WriteRequest(conn, req)
 	if err != nil {

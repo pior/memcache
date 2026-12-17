@@ -954,3 +954,50 @@ func TestProtocolErrorAliases(t *testing.T) {
 		})
 	}
 }
+
+// Every entry point fails with ErrClientClosed once Close has returned,
+// before routing: with no server to route to, it used to answer ErrNoServers.
+func TestClient_OperationsAfterCloseFailWithErrClientClosed(t *testing.T) {
+	get := func() *meta.Request { return meta.NewRequest(meta.CmdGet, "k", nil).AddReturnValue() }
+	operations := map[string]func(*Client) error{
+		"Execute": func(c *Client) error {
+			return c.Execute(t.Context(), get(), func(*meta.Response) { t.Error("fn must not run") })
+		},
+		"ExecuteBatch": func(c *Client) error {
+			_, err := c.ExecuteBatch(t.Context(), []*meta.Request{get()})
+			return err
+		},
+		"ExecuteBatch with an invalid request": func(c *Client) error {
+			_, err := c.ExecuteBatch(t.Context(), []*meta.Request{meta.NewRequest(meta.CmdNoOp, "", nil)})
+			return err
+		},
+		"FlushAll": func(c *Client) error { return c.FlushAll(t.Context()) },
+		"Stats": func(c *Client) error {
+			_, err := c.Stats(t.Context())
+			return err
+		},
+		"Get": func(c *Client) error {
+			_, err := c.Get(t.Context(), "k")
+			return err
+		},
+		"MultiGet": func(c *Client) error {
+			_, err := c.MultiGet(t.Context(), []string{"k1", "k2"})
+			return err
+		},
+	}
+	serverLists := map[string]Servers{
+		"no server":  StaticServers(),
+		"one server": StaticServers("localhost:11211"),
+	}
+
+	for listName, servers := range serverLists {
+		for opName, op := range operations {
+			t.Run(listName+"/"+opName, func(t *testing.T) {
+				client := NewClient(servers, Config{Dialer: &mockDialer{error: errors.New("dial must not happen")}})
+				client.Close()
+
+				assert.ErrorIs(t, op(client), ErrClientClosed)
+			})
+		}
+	}
+}

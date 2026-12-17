@@ -22,11 +22,9 @@ const reapAfterMissedPasses = 2
 type serverPools struct {
 	mu     sync.RWMutex
 	byAddr map[string]*poolEntry
-	closed bool
-
-	// closedEarly mirrors closed for isClosed, without the lock. closed stays
-	// the one getOrCreate and reapDeparted decide on.
-	closedEarly atomic.Bool
+	// closed is only written under mu, so a reader holding mu sees it
+	// together with byAddr; isClosed reads it without the lock.
+	closed atomic.Bool
 }
 
 // poolEntry pairs a pool with its reaping state.
@@ -44,11 +42,13 @@ func newServerPools() *serverPools {
 
 // getOrCreate returns the pool for addr, lazily creating it with create.
 func (p *serverPools) getOrCreate(addr string, create func() (*ServerPool, error)) (*ServerPool, error) {
-	// Fast path: read lock. The closed check must come first: pools stay in
-	// byAddr after closeAll, and handing one out post-Close would surface
-	// ErrPoolClosed instead of the promised ErrClientClosed.
+	// Fast path: read lock. The Client's entry check already answers an
+	// operation issued after Close; the closed check here is for one that
+	// overlaps Close. It comes first because pools stay in byAddr after
+	// closeAll: handing one out would fail with ErrPoolClosed rather
+	// than ErrClientClosed.
 	p.mu.RLock()
-	closed := p.closed
+	closed := p.closed.Load()
 	entry, exists := p.byAddr[addr]
 	p.mu.RUnlock()
 	if closed {
@@ -62,7 +62,7 @@ func (p *serverPools) getOrCreate(addr string, create func() (*ServerPool, error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed {
+	if p.closed.Load() {
 		return nil, ErrClientClosed
 	}
 
@@ -85,7 +85,7 @@ func (p *serverPools) getOrCreate(addr string, create func() (*ServerPool, error
 // ErrNoServers for an empty list. getOrCreate still checks under the lock for
 // an operation that overlaps Close.
 func (p *serverPools) isClosed() bool {
-	return p.closedEarly.Load()
+	return p.closed.Load()
 }
 
 // snapshot returns the current pools, so callers iterate without the lock.
@@ -109,7 +109,7 @@ func (p *serverPools) reapDeparted(live map[string]struct{}) []*ServerPool {
 
 	// A caller-driven pass can still arrive after the client closed: leave
 	// shutdown to closeAll rather than racing it on the same pools.
-	if p.closed {
+	if p.closed.Load() {
 		return nil
 	}
 
@@ -134,8 +134,7 @@ func (p *serverPools) closeAll() []*ServerPool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.closed = true
-	p.closedEarly.Store(true)
+	p.closed.Store(true)
 	pools := make([]*ServerPool, 0, len(p.byAddr))
 	for _, entry := range p.byAddr {
 		pools = append(pools, entry.sp)

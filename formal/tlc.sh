@@ -80,6 +80,14 @@ model_dirs() {
 	fi
 }
 
+# A wrong path must not pass for a model that checks clean.
+require_models() {
+	local dir
+	for dir in "$@"; do
+		compgen -G "$dir/*.tla" >/dev/null || die "no model in $dir"
+	done
+}
+
 pluscal_specs() {
 	grep -l -- '--\(fair \)\?algorithm' "$1"/*.tla 2>/dev/null || true
 }
@@ -93,6 +101,7 @@ translate() {
 
 cmd_translate() {
 	local dir spec
+	require_models "$@"
 	while read -r dir; do
 		for spec in $(pluscal_specs "$dir"); do
 			translate "$spec"
@@ -167,6 +176,7 @@ check_model() {
 
 cmd_check() {
 	local dir
+	require_models "$@"
 	while read -r dir; do
 		check_model "$dir"
 	done < <(model_dirs "$@")

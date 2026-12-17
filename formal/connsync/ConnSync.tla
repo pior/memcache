@@ -10,7 +10,8 @@
 (* Models, as one client process running operations one after another on *)
 (* the same connection (the pool hands a connection to one operation at a *)
 (* time):                                                                  *)
-(*   Connection.Execute and ServerPool.execRequestDirect (single request); *)
+(*   Connection.Execute / roundTrip and ServerPool.Execute, exchange,      *)
+(*   roundTrip (single request);                                           *)
 (*   Connection.ExecuteBatch and ServerPool.execBatchDirect (pipeline),    *)
 (*   with abortsBatch (an ms answered with CLIENT_ERROR or ERROR ends it);  *)
 (*   Commands.executeBatch (keeps the replies of a batch by position, an  *)
@@ -477,7 +478,7 @@ Loop:
                     k \in {k \in DOMAIN resps : resps[k].st \notin Errors}};
         end if;
 
-    \* ---- execRequestDirect / execBatchDirect: release or destroy ------
+    \* ---- ServerPool.Execute / execBatchDirect: release or destroy -----
     Finish:
         \* A failed server batch hands over nothing (no per-server
         \* salvage): its replies may belong to other requests.

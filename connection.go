@@ -16,7 +16,7 @@ import (
 
 // NewConnection creates a connection with a per-operation timeout.
 // The timeout is a per-operation upper bound: each operation's deadline is the
-// earlier of the context deadline and now+timeout (see setDeadline). The cap
+// earlier of the context deadline and now+timeout. The cap
 // cannot be disabled — a non-positive timeout selects DefaultOperationTimeout,
 // so a Connection is never left unbounded against a hung-but-connected peer;
 // pass a large explicit value when a long budget is genuinely needed.
@@ -106,7 +106,8 @@ func checkExecutable(req *meta.Request) error {
 
 // Execute implements the Executor interface.
 // Executes a single request and calls fn with the decoded response.
-// The deadline is the earlier of the context deadline and now+defaultTimeout.
+// The deadline is the earlier of the context deadline and now plus the timeout
+// given to NewConnection.
 //
 // The response passed to fn is owned by the connection and reused by the
 // next Execute call: it and its Data/Flags storage are only valid until fn
@@ -204,7 +205,7 @@ func (c *Connection) checkDrained() error {
 // The connection must then be closed, as after any CLIENT_ERROR.
 //
 // Deadline handling: The deadline is extended before reading each response to prevent
-// timeout due to cumulative time across multiple responses (inspired by Grafana PR #16).
+// timeout due to cumulative time across multiple responses.
 func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, error) {
 	if len(reqs) == 0 {
 		return nil, nil

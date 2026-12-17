@@ -239,11 +239,13 @@ func ExampleClient_ExecuteBatch() {
 		// Refresh a session, expiring in 5 minutes.
 		meta.NewRequest(meta.CmdSet, "session:42", []byte("live")).
 			AddTTL(300),
-		// Bump a hit counter, creating it on miss with a 1 hour TTL.
+		// Bump a hit counter, creating it on miss with a 1 hour TTL. A created
+		// counter takes the initial value as is, without the delta, so the
+		// first hit counts as 1.
 		meta.NewRequest(meta.CmdArithmetic, "hits:42", nil).
 			AddModeIncrement().
 			AddDelta(1).
-			AddInitialValue(0).
+			AddInitialValue(1).
 			AddVivify(3600).
 			AddReturnValue(),
 	}

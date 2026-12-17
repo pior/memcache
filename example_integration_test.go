@@ -49,7 +49,7 @@ func TestIntegration_ExampleExecuteBatch(t *testing.T) {
 			meta.NewRequest(meta.CmdArithmetic, "hits:42", nil).
 				AddModeIncrement().
 				AddDelta(1).
-				AddInitialValue(0).
+				AddInitialValue(1).
 				AddVivify(3600).
 				AddReturnValue(),
 		}
@@ -70,14 +70,14 @@ func TestIntegration_ExampleExecuteBatch(t *testing.T) {
 	assert.True(t, resps[1].IsSuccess(), "the set is stored")
 
 	require.True(t, resps[2].HasValue(), "the increment returns a value")
-	assert.Equal(t, "0", string(resps[2].Data),
+	assert.Equal(t, "1", string(resps[2].Data),
 		"a vivified counter starts at the initial value, the delta is not applied")
 
 	resps, err = client.ExecuteBatch(ctx, newBatch())
 	require.NoError(t, err)
 	hits, err := strconv.ParseUint(string(resps[2].Data), 10, 64)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(1), hits, "the second pass increments")
+	assert.Equal(t, uint64(2), hits, "the second pass increments")
 }
 
 // ExampleClient_Increment: a counter created on first use and incremented

@@ -57,7 +57,7 @@ regression test, like any other bug.
 
 | Model | Go code | Properties |
 |-------|---------|------------|
-| `connsync` | `Connection.Execute`, `ExecuteBatch`, `checkExecutable`, `ServerPool.execRequestDirect`, `execBatchDirect`, `Commands.executeBatch`, `meta.ShouldCloseConnection` | no reply reaches a request it was not produced for; no connection returns to the pool owing a reply; a batch never holds more replies than requests |
+| `connsync` | `Connection.Execute`, `ExecuteBatch`, `checkExecutable`, `ServerPool.execRequestDirect`, `execBatchDirect`, `Commands.executeBatch`, `meta.ShouldCloseConnection` | no reply reaches a request it was not produced for; no connection returns to the pool owing a reply; a batch never holds more replies than requests; a good reply on a stream in step is never rejected; an error reply that closes the connection reaches the caller |
 | `lifecycle` | `Client.Execute` (entry check, routing), `serverPools.getOrCreate`, `reapDeparted`, `closeAll`, `Client.Close`, `maintenanceLoop`, `runMaintenancePass`, `ServerPool.acquireHealthy`, `checkIdleConnections`, puddle | no connection or pool left after `Close`; a reaped pool is closed; an operation issued after `Close` gets `ErrClientClosed`; capacity; reaping grace; `Close` returns |
 
 Planned: breaker timeout attribution.

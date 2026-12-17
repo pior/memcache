@@ -190,7 +190,11 @@ func TestFlags_Validate_AcceptsEveryDefinedFlag(t *testing.T) {
 	for _, flagType := range definedFlagTypes {
 		t.Run(string(flagType), func(t *testing.T) {
 			var f Flags
-			f.Add(flagType)
+			if takesToken(flagType) {
+				f.AddTokenString(flagType, "1")
+			} else {
+				f.Add(flagType)
+			}
 			if err := f.Validate(); err != nil {
 				t.Errorf("Validate() = %v, want nil", err)
 			}
@@ -199,40 +203,129 @@ func TestFlags_Validate_AcceptsEveryDefinedFlag(t *testing.T) {
 }
 
 func TestFlags_Validate(t *testing.T) {
-	tests := []struct {
-		name    string
-		flags   Flags
-		wantErr bool
-	}{
-		{name: "empty", flags: Flags{}},
-		{name: "ordinary", flags: flagsOnWire(" v c t")},
-		{name: "opaque at the limit", flags: flagsOnWire(" O" + strings.Repeat("x", MaxOpaqueLength))},
-		{name: "opaque one byte over", flags: flagsOnWire(" O" + strings.Repeat("x", MaxOpaqueLength+1)), wantErr: true},
-		{name: "a long token is fine for a flag that is not opaque", flags: flagsOnWire(" M" + strings.Repeat("S", MaxOpaqueLength+1))},
-		{name: "flag type is CR", flags: flagsOnWire(" \r"), wantErr: true},
-		{name: "flag type is LF", flags: flagsOnWire(" \n"), wantErr: true},
-		{name: "first letters of the ASCII range", flags: flagsOnWire(" A Z a z")},
-		{name: "flag type is a symbol memcached runs the value after", flags: flagsOnWire(" !x"), wantErr: true},
-		{name: "flag type is a digit", flags: flagsOnWire(" 1"), wantErr: true},
-		{name: "flag type is between Z and a", flags: flagsOnWire(" [x"), wantErr: true},
-		{name: "flag type is just before A", flags: flagsOnWire(" @"), wantErr: true},
-		{name: "flag type is just after z", flags: flagsOnWire(" {"), wantErr: true},
-		{name: "flag type is NUL", flags: flagsOnWire(" \x00"), wantErr: true},
-		{name: "flag type is not ASCII", flags: flagsOnWire(" \x80"), wantErr: true},
-		{name: "a space in a token starts a flag that is not a letter", flags: flagsOnWire(" T0 !x"), wantErr: true},
-		{name: "flag after the first is not a letter", flags: flagsOnWire(" v !x"), wantErr: true},
-		{name: "token carries CR", flags: flagsOnWire(" Otok\rmn"), wantErr: true},
-		{name: "token carries LF", flags: flagsOnWire(" Otok\nmn"), wantErr: true},
-	}
+	t.Run("built by hand in package", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			flags   Flags
+			wantErr bool
+		}{
+			{name: "empty", flags: Flags{}},
+			{name: "ordinary", flags: flagsOnWire(" v c t")},
+			{name: "opaque at the limit", flags: flagsOnWire(" O" + strings.Repeat("x", MaxOpaqueLength))},
+			{name: "opaque one byte over", flags: flagsOnWire(" O" + strings.Repeat("x", MaxOpaqueLength+1)), wantErr: true},
+			{name: "a long token is fine for a flag that is not opaque", flags: flagsOnWire(" M" + strings.Repeat("S", MaxOpaqueLength+1))},
+			{name: "flag type is CR", flags: flagsOnWire(" \r"), wantErr: true},
+			{name: "flag type is LF", flags: flagsOnWire(" \n"), wantErr: true},
+			{name: "first letters of the ASCII range", flags: flagsOnWire(" A Z a z")},
+			{name: "flag type is a symbol memcached runs the value after", flags: flagsOnWire(" !x"), wantErr: true},
+			{name: "flag type is a digit", flags: flagsOnWire(" 1"), wantErr: true},
+			{name: "flag type is between Z and a", flags: flagsOnWire(" [x"), wantErr: true},
+			{name: "flag type is just before A", flags: flagsOnWire(" @"), wantErr: true},
+			{name: "flag type is just after z", flags: flagsOnWire(" {"), wantErr: true},
+			{name: "flag type is NUL", flags: flagsOnWire(" \x00"), wantErr: true},
+			{name: "flag type is not ASCII", flags: flagsOnWire(" \x80"), wantErr: true},
+			{name: "a space in a token starts a flag that is not a letter", flags: flagsOnWire(" T0 !x"), wantErr: true},
+			{name: "flag after the first is not a letter", flags: flagsOnWire(" v !x"), wantErr: true},
+			{name: "token carries CR", flags: flagsOnWire(" Otok\rmn"), wantErr: true},
+			{name: "token carries LF", flags: flagsOnWire(" Otok\nmn"), wantErr: true},
+			{name: "token carries NUL", flags: flagsOnWire(" Otok\x00"), wantErr: true},
+			{name: "token carries DEL", flags: flagsOnWire(" Otok\x7f"), wantErr: true},
+			{name: "flags without a token", flags: flagsOnWire(" v q k b s t f c h l u x I")},
+			{name: "token flags with their tokens", flags: flagsOnWire(" C1 D1 E1 F1 J1 MS N1 Oa R1 T1")},
+			{name: "token flag without its token, before another flag", flags: flagsOnWire(" T v"), wantErr: true},
+			// Byte-identical to an opaque "a b" once flattened: only the Add
+			// methods can tell, see "recorded by the Add methods".
+			{name: "opaque then the base64-key flag", flags: flagsOnWire(" Oa b")},
+		}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.flags.Validate()
-			if tt.wantErr == (err == nil) {
-				t.Errorf("Validate() = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := tt.flags.Validate()
+				if tt.wantErr == (err == nil) {
+					t.Errorf("Validate() = %v, wantErr %v", err, tt.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("every token flag needs its token", func(t *testing.T) {
+		for _, flagType := range []FlagType{
+			FlagCAS, FlagDelta, FlagExplicitCAS, FlagClientFlags, FlagInitialValue,
+			FlagMode, FlagVivify, FlagOpaque, FlagRecache, FlagTTL,
+		} {
+			t.Run(string(flagType), func(t *testing.T) {
+				var f Flags
+				f.AddTokenString(flagType, "")
+				err := f.Validate()
+				if err == nil {
+					t.Fatalf("Validate() = nil, want an error for %q", f.String())
+				}
+				if got, want := err.Error(), "flag "+string(flagType)+" needs a token"; got != want {
+					t.Errorf("Validate() error = %q, want %q", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("recorded by the Add methods", func(t *testing.T) {
+		tests := []struct {
+			name string
+			add  func(*Flags)
+		}{
+			{name: "token with a space", add: func(f *Flags) { f.AddTokenString(FlagOpaque, "a b") }},
+			{name: "token bytes with a space", add: func(f *Flags) { f.AddTokenBytes(FlagOpaque, []byte("a b")) }},
+			{name: "token starting with a space", add: func(f *Flags) { f.AddTokenString(FlagOpaque, " a") }},
+			{name: "token ending with a space", add: func(f *Flags) { f.AddTokenString(FlagOpaque, "a ") }},
+			{name: "token with a control byte", add: func(f *Flags) { f.AddTokenString(FlagOpaque, "a\x00b") }},
+			{name: "opaque too long", add: func(f *Flags) { f.AddTokenString(FlagOpaque, strings.Repeat("x", MaxOpaqueLength+1)) }},
+			{name: "flag type is a space", add: func(f *Flags) { f.Add(FlagType(' ')) }},
+			{name: "flag type is LF", add: func(f *Flags) { f.Add(FlagType('\n')) }},
+			{name: "int flag type is a digit", add: func(f *Flags) { f.AddInt(FlagType('9'), 1) }},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var f Flags
+				tt.add(&f)
+				if err := f.Validate(); err == nil {
+					t.Fatalf("Validate() = nil, want an error for %q", f.String())
+				}
+
+				if err := f.Clone().Validate(); err == nil {
+					t.Error("Clone().Validate() = nil, want the recorded error to travel with the clone")
+				}
+
+				f.Reset()
+				if err := f.Validate(); err != nil {
+					t.Errorf("Validate() after Reset() = %v, want nil", err)
+				}
+			})
+		}
+	})
+
+	t.Run("a space in a token says so", func(t *testing.T) {
+		// The marker goes before the flag: at the start of the flags, or at
+		// the end of the previous flag's token.
+		for name, previous := range map[string]func(*Flags){
+			"first flag":    func(*Flags) {},
+			"after a flag":  func(f *Flags) { f.Add(FlagReturnValue) },
+			"after a token": func(f *Flags) { f.AddInt(FlagTTL, 60) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				var f Flags
+				previous(&f)
+				f.AddTokenString(FlagOpaque, "a b")
+
+				err := f.Validate()
+				if err == nil {
+					t.Fatal("Validate() = nil, want an error")
+				}
+				if got, want := err.Error(), "contains a space"; !strings.Contains(got, want) {
+					t.Errorf("Validate() error = %q, want it to mention %q", got, want)
+				}
+			})
+		}
+	})
 }
 
 // definedFlagTypes lists every FlagType constant of the package.

@@ -2,6 +2,8 @@ package memcache
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,46 @@ func newBatchTestClient(t *testing.T, responses ...string) (Querier, *testutils.
 	t.Helper()
 	mock := testutils.NewConnectionMock(responses...)
 	return newTestClient(t, mock), mock
+}
+
+// statusText renders a Status for assertions, "-" when it got no answer.
+func statusText(s Status) string {
+	if !s.Answered() {
+		return "-"
+	}
+	return s.String()
+}
+
+func describeItems(items []Item) string {
+	parts := make([]string, len(items))
+	for i, item := range items {
+		parts[i] = item.Key + "=" + statusText(item.Status)
+	}
+	return strings.Join(parts, " ")
+}
+
+func describeStatuses(statuses []Status) string {
+	parts := make([]string, len(statuses))
+	for i, s := range statuses {
+		parts[i] = statusText(s)
+	}
+	return strings.Join(parts, " ")
+}
+
+func storeStatuses(results []StoreResult) []Status {
+	statuses := make([]Status, len(results))
+	for i, r := range results {
+		statuses[i] = r.Status
+	}
+	return statuses
+}
+
+// opErrorKey returns the Key of the first *OpError in err.
+func opErrorKey(t *testing.T, err error) string {
+	t.Helper()
+	opErr, ok := errors.AsType[*OpError](err)
+	require.True(t, ok, "no *OpError in %v", err)
+	return opErr.Key
 }
 
 func TestCommands_MultiGet(t *testing.T) {
@@ -52,19 +94,22 @@ func TestCommands_MultiGet(t *testing.T) {
 		assert.Nil(t, items)
 	})
 
-	t.Run("protocol error names the key", func(t *testing.T) {
+	t.Run("an error reply leaves only its key unanswered", func(t *testing.T) {
 		bc, _ := newBatchTestClient(t, "EN\r\n", "SERVER_ERROR busy\r\n", "MN\r\n")
 
-		_, err := bc.MultiGet(ctx, []string{"k1", "k2"})
+		items, err := bc.MultiGet(ctx, []string{"k1", "k2"})
+		assert.Equal(t, "k1=NotFound k2=-", describeItems(items))
 		var serverErr *meta.ServerError
 		require.ErrorAs(t, err, &serverErr)
-		assert.ErrorContains(t, err, "k2")
+		assert.Equal(t, "k2", opErrorKey(t, err), "the key is in OpError.Key, not in the message")
+		assert.EqualError(t, err, "memcache: get: SERVER_ERROR: busy")
 	})
 
 	t.Run("a reply mg cannot produce fails the batch", func(t *testing.T) {
 		bc, _ := newBatchTestClient(t, "EN\r\n", "HD\r\n", "MN\r\n")
 
-		_, err := bc.MultiGet(ctx, []string{"k1", "k2"})
+		items, err := bc.MultiGet(ctx, []string{"k1", "k2"})
+		assert.Equal(t, "k1=- k2=-", describeItems(items), "the stream is out of step: no reply is trusted")
 		var parseErr *meta.ParseError
 		require.ErrorAs(t, err, &parseErr)
 		assert.EqualError(t, err, "memcache: batch on localhost:11211: parse error: unexpected HD reply to mg")
@@ -97,18 +142,20 @@ func TestCommands_MultiSet(t *testing.T) {
 	t.Run("not stored is unexpected for a plain set", func(t *testing.T) {
 		bc, _ := newBatchTestClient(t, "HD\r\n", "NS\r\n", "MN\r\n")
 
-		_, err := bc.MultiSet(ctx, []SetItem{{Key: "k1", Value: []byte("v1")}, {Key: "k2", Value: []byte("v2")}})
-		require.ErrorContains(t, err, "k2")
-		assert.ErrorContains(t, err, "NS")
+		results, err := bc.MultiSet(ctx, []SetItem{{Key: "k1", Value: []byte("v1")}, {Key: "k2", Value: []byte("v2")}})
+		assert.Equal(t, "Applied -", describeStatuses(storeStatuses(results)))
+		assert.EqualError(t, err, "memcache: set: unexpected store status: NS")
+		assert.Equal(t, "k2", opErrorKey(t, err))
 	})
 
-	t.Run("protocol error names the key", func(t *testing.T) {
+	t.Run("an error reply leaves only its item unanswered", func(t *testing.T) {
 		bc, _ := newBatchTestClient(t, "HD\r\n", "CLIENT_ERROR object too large\r\n", "MN\r\n")
 
-		_, err := bc.MultiSet(ctx, []SetItem{{Key: "k1", Value: []byte("v1")}, {Key: "k2", Value: []byte("v2")}})
+		results, err := bc.MultiSet(ctx, []SetItem{{Key: "k1", Value: []byte("v1")}, {Key: "k2", Value: []byte("v2")}})
+		assert.Equal(t, "Applied -", describeStatuses(storeStatuses(results)))
 		var clientErr *meta.ClientError
 		require.ErrorAs(t, err, &clientErr)
-		assert.ErrorContains(t, err, "k2")
+		assert.Equal(t, "k2", opErrorKey(t, err))
 	})
 
 	t.Run("empty items", func(t *testing.T) {
@@ -131,12 +178,13 @@ func TestCommands_MultiDelete(t *testing.T) {
 		assert.Equal(t, []Status{StatusApplied, StatusNotFound}, statuses)
 	})
 
-	t.Run("unexpected status names the key", func(t *testing.T) {
+	t.Run("an unexpected status leaves its key unanswered", func(t *testing.T) {
 		bc, _ := newBatchTestClient(t, "HD\r\n", "NS\r\n", "MN\r\n")
 
-		_, err := bc.MultiDelete(ctx, []string{"k1", "k2"})
-		require.ErrorContains(t, err, "k2")
-		assert.ErrorContains(t, err, "NS")
+		statuses, err := bc.MultiDelete(ctx, []string{"k1", "k2"})
+		assert.Equal(t, "Applied -", describeStatuses(statuses))
+		assert.EqualError(t, err, "memcache: delete: delete failed with status: NS")
+		assert.Equal(t, "k2", opErrorKey(t, err))
 	})
 
 	t.Run("empty keys", func(t *testing.T) {

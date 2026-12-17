@@ -238,9 +238,8 @@ func (g *Generator) doBatchGet(ctx context.Context, rng *rand.Rand) (metrics.Out
 		keys[i] = workload.Key(keyIDs[i])
 	}
 	items, err := g.client.MultiGet(ctx, keys)
-	if err != nil {
-		return g.classify(err), keyIDs[0], nil
-	}
+	// Check the answered values even when other keys failed: a value given
+	// to the wrong key during an outage would show here.
 	anyHit := false
 	for i, item := range items {
 		if item.Status.OK() {
@@ -249,6 +248,9 @@ func (g *Generator) doBatchGet(ctx context.Context, rng *rand.Rand) (metrics.Out
 			}
 			anyHit = true
 		}
+	}
+	if err != nil {
+		return g.classify(err), keyIDs[0], nil
 	}
 	if anyHit {
 		return metrics.OutcomeHit, keyIDs[0], nil

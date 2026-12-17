@@ -13,7 +13,8 @@
 (*   Connection.Execute and ServerPool.execRequestDirect (single request); *)
 (*   Connection.ExecuteBatch and ServerPool.execBatchDirect (pipeline),    *)
 (*   with abortsBatch (an ms answered with CLIENT_ERROR or ERROR ends it);  *)
-(*   Commands.executeBatch (rejects a batch with any error reply);         *)
+(*   Commands.executeBatch (keeps the replies of a batch by position, an  *)
+(*   error reply leaving only its own request unanswered);                 *)
 (*   checkExecutable (no quiet request, no mn in a batch);               *)
 (*   meta.ValidateRequest (including the flag first-byte check),          *)
 (*   meta.ValidateResponse, meta.ShouldCloseConnection;                    *)
@@ -40,6 +41,9 @@
 (*   - an ms with 17+ flag tokens: CLIENT_ERROR, then the data block is    *)
 (*     run as command lines, producing replies to no request;              *)
 (*   - a command line over 2048 bytes: close without a reply;              *)
+(*   - an mg with b and k, up to 1.6.45: the key returned raw, which can   *)
+(*     hold a CRLF and split the reply in two (SPLIT, then a fragment that *)
+(*     reads as a reply to no request);                                    *)
 (*   - the peer going away at any time, possibly mid-reply (truncated);    *)
 (*   - any delay: the client's deadline can fire whenever it waits.        *)
 (* Not modelled: flush_all, stats (ExecuteStats destroys the              *)
@@ -64,6 +68,11 @@
 (*                           review fix                                    *)
 (*   "mg_cas_rejects_hd"     an mg with C and v does not accept HD, as     *)
 (*                           before #200                                   *)
+(*   "keep_on_parse_error"   a server's batch that fails still hands over  *)
+(*                           the replies it read: per-server salvage, the  *)
+(*                           choice partial batch results did not make     *)
+(*   "accept_raw_key"        a raw key returned for a base64-key request   *)
+(*                           is accepted, as before #195                   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -76,7 +85,8 @@ CONSTANTS
 MutantNames == {"parse_error_reusable", "client_error_reusable",
                 "release_on_timeout", "no_batch_bound", "lazy_batch_validation",
                 "accept_unframeable", "read_past_ms_error",
-                "drain_hides_error", "mg_cas_rejects_hd"}
+                "drain_hides_error", "mg_cas_rejects_hd",
+                "keep_on_parse_error", "accept_raw_key"}
 ASSUME Mutant \subseteq MutantNames
 
 Seeded(m) == m \in Mutant
@@ -91,6 +101,7 @@ Seeded(m) == m \in Mutant
 (*   "mg"  mg with v, as Get and MultiGet send it                          *)
 (*   "mgc" mg with C and v, through Execute (Commands never sends it)      *)
 (*   "ma"  ma with v, as Increment and Decrement send it                   *)
+(*   "mgb" mg with b, k and v, through Execute (Commands never sends b)    *)
 (***************************************************************************)
 Shape(c, q, f) == [cmd |-> c, quiet |-> q, flaw |-> f]
 
@@ -101,7 +112,7 @@ SingleShapes ==
     { Shape("mg", FALSE, "none"), Shape("ms", FALSE, "none"),
       Shape("md", FALSE, "none"), Shape("mn", FALSE, "none"),
       Shape("mgc", FALSE, "none"), Shape("ma", FALSE, "none"),
-      Shape("mg", TRUE, "none"),
+      Shape("mgb", FALSE, "none"), Shape("mg", TRUE, "none"),
       Shape("ms", FALSE, "too_many"), Shape("mg", FALSE, "long"),
       Shape("mg", FALSE, "invalid") }
 
@@ -143,6 +154,7 @@ Errors == {"CLIENT_ERROR", "SERVER_ERROR", "ERROR", "ABORTED"}
 \*   mn:  MN.
 Produces(cmd) ==
     CASE cmd = "mg"  -> {"VA", "EN"}
+      [] cmd = "mgb" -> {"VA", "EN"}
       [] cmd = "mgc" -> {"VA", "HD", "EN"}
       [] cmd = "ms"  -> {"HD", "NS", "EX", "NF"}
       [] cmd = "md"  -> {"HD", "NF", "EX"}
@@ -152,6 +164,7 @@ Produces(cmd) ==
 \* Nominal statuses the q flag suppresses.
 Suppressed(cmd) ==
     CASE cmd = "mg"  -> {"EN"}
+      [] cmd = "mgb" -> {"EN"}
       [] cmd = "mgc" -> {"EN"}
       [] cmd = "ms"  -> {"HD"}
       [] cmd = "md"  -> {"HD"}
@@ -161,6 +174,8 @@ Suppressed(cmd) ==
 \* meta.statusAllowed, read from the Go code.
 Allowed(cmd) ==
     CASE cmd = "mg"  -> {"VA", "EN"}
+      [] cmd = "mgb" -> IF Seeded("accept_raw_key") THEN {"VA", "EN", "SPLIT"}
+                                                  ELSE {"VA", "EN"}
       [] cmd = "mgc" -> IF Seeded("mg_cas_rejects_hd") THEN {"VA", "EN"}
                                                      ELSE {"HD", "VA", "EN"}
       [] cmd = "ms"  -> {"HD", "NS", "EX", "NF"}
@@ -170,6 +185,9 @@ Allowed(cmd) ==
 
 \* What running a data block as command lines can answer.
 InjectedStatuses == {"VA", "HD", "MN", "ERROR"}
+
+\* What the rest of a raw key after its CRLF can read as (S12).
+SplitTails == {"VA", "EN"}
 
 (***************************************************************************)
 (* Client errors and the reuse decision.                                  *)
@@ -199,7 +217,8 @@ ClosingErrorFor(r, qs) ==
 
 \* Reply r, read at position p of a batch of qs, is not the one produced for
 \* the request at p.
-Skewed(r, p, qs) == p > Len(qs) \/ r.for # qs[p].id
+\* A SPLIT reply is the first half of one: the rest follows as another.
+Skewed(r, p, qs) == p > Len(qs) \/ r.for # qs[p].id \/ r.st = "SPLIT"
 
 \* A reply in rs carries an error that closes the connection.
 ClosingReply(rs) == \E k \in DOMAIN rs : rs[k].st \in Errors /\ ShouldClose(ErrKind(rs[k].st))
@@ -250,9 +269,8 @@ variables
     err = "none",
     \* Ghosts for A4 and A5, per operation: a reply read was not produced
     \* for the request it was matched to, or bytes followed the last one
-    \* (skew); a reply was cut short (cut); a reply read was an error that
-    \* closes the connection, produced for a request of this operation
-    \* (closingErr).
+    \* (skew); a reply was cut short (cut); a reply read while the stream
+    \* was in step was an error that closes the connection (closingErr).
     skew = FALSE,
     cut = FALSE,
     closingErr = FALSE;
@@ -384,12 +402,15 @@ Loop:
             await s2c # <<>>;
             with r = Head(s2c), arrived \in BOOLEAN do
                 s2c := Tail(s2c);
+                \* An error reply counts for A5 only while the stream is
+                \* still in step: read before skew is updated.
+                closingErr := closingErr \/ (ClosingErrorFor(r, reqs) /\ ~skew
+                                             /\ ~Skewed(r, Len(resps) + 1, reqs));
                 \* The marker answers the mn the client added (id 0); bytes
                 \* after it are out of step.
                 skew := skew \/ IF r.st = "MN" THEN r.for # 0 \/ (arrived /\ s2c # <<>>)
                                                ELSE Skewed(r, Len(resps) + 1, reqs);
                 cut := r.st = "TRUNC";
-                closingErr := closingErr \/ ClosingErrorFor(r, reqs);
                 if r.st = "TRUNC" then
                     err := "parse";
                     goto Finish;
@@ -406,9 +427,16 @@ Loop:
                     goto Finish;
                 elsif Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r) then
                     \* The rest of the stream may answer the ms value's
-                    \* commands: it is left unread.
+                    \* commands: it is left unread. Like the marker, the abort
+                    \* reaches checkDrained, which a closing reply skips.
                     resps := Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1);
-                    goto BCheck;
+                    if arrived /\ s2c # <<>>
+                       /\ (Seeded("drain_hides_error") \/ ~ClosingReply(resps)) then
+                        err := "parse"; \* checkDrained
+                        goto Finish;
+                    else
+                        goto BCheck;
+                    end if;
                 else
                     resps := Append(resps, r);
                     goto BRead;
@@ -442,9 +470,8 @@ Loop:
             end if;
         end with;
         \* Positional results, as promised without quiet requests. Commands
-        \* also rejects the whole batch when any reply is an error.
-        if ~HasQuiet(reqs)
-           /\ (layer = "pool_batch" \/ \A k \in DOMAIN resps : resps[k].st \notin Errors) then
+        \* keeps them too: an error reply leaves only its request unanswered.
+        if ~HasQuiet(reqs) then
             delivered := delivered \cup
                 {[req |-> reqs[k].id, rep |-> resps[k]] :
                     k \in {k \in DOMAIN resps : resps[k].st \notin Errors}};
@@ -452,6 +479,13 @@ Loop:
 
     \* ---- execRequestDirect / execBatchDirect: release or destroy ------
     Finish:
+        \* A failed server batch hands over nothing (no per-server
+        \* salvage): its replies may belong to other requests.
+        if Seeded("keep_on_parse_error") /\ layer # "single" /\ err # "none" then
+            delivered := delivered \cup
+                {[req |-> reqs[k].id, rep |-> resps[k]] :
+                    k \in {k \in DOMAIN resps : resps[k].st \notin Errors}};
+        end if;
         if ShouldClose(err) then
             destroy();
             goto Loop;
@@ -487,6 +521,13 @@ Serve:
                             if ~(r.quiet /\ st \in Suppressed(r.cmd)) then
                                 s2c := Append(s2c, [for |-> r.id, st |-> st]);
                             end if;
+                        end with;
+                    or
+                        \* S12: a raw key with a CRLF splits the reply.
+                        await r.cmd = "mgb";
+                        c2s := Tail(c2s);
+                        with tl \in SplitTails do
+                            s2c := s2c \o <<[for |-> r.id, st |-> "SPLIT"], [for |-> NoRequest, st |-> tl]>>;
                         end with;
                     or
                         await r.cmd # "mn";
@@ -707,10 +748,11 @@ BRead == /\ pc["client"] = "BRead"
                /\ LET r == Head(s2c) IN
                     \E arrived \in BOOLEAN:
                       /\ s2c' = Tail(s2c)
+                      /\ closingErr' = (closingErr \/ (ClosingErrorFor(r, reqs) /\ ~skew
+                                                       /\ ~Skewed(r, Len(resps) + 1, reqs)))
                       /\ skew' = (skew \/ IF r.st = "MN" THEN r.for # 0 \/ (arrived /\ s2c' # <<>>)
                                                          ELSE Skewed(r, Len(resps) + 1, reqs))
                       /\ cut' = (r.st = "TRUNC")
-                      /\ closingErr' = (closingErr \/ ClosingErrorFor(r, reqs))
                       /\ IF r.st = "TRUNC"
                             THEN /\ err' = "parse"
                                  /\ pc' = [pc EXCEPT !["client"] = "Finish"]
@@ -729,10 +771,15 @@ BRead == /\ pc["client"] = "BRead"
                                                        /\ resps' = resps
                                                   ELSE /\ IF Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r)
                                                              THEN /\ resps' = Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1)
-                                                                  /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
+                                                                  /\ IF arrived /\ s2c' # <<>>
+                                                                        /\ (Seeded("drain_hides_error") \/ ~ClosingReply(resps'))
+                                                                        THEN /\ err' = "parse"
+                                                                             /\ pc' = [pc EXCEPT !["client"] = "Finish"]
+                                                                        ELSE /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
+                                                                             /\ err' = err
                                                              ELSE /\ resps' = Append(resps, r)
                                                                   /\ pc' = [pc EXCEPT !["client"] = "BRead"]
-                                                       /\ err' = err
+                                                                  /\ err' = err
             \/ /\ s2c = <<>> /\ peerClosed
                /\ err' = "eof"
                /\ pc' = [pc EXCEPT !["client"] = "Finish"]
@@ -767,7 +814,6 @@ BConsume == /\ pc["client"] = "BConsume"
                     ELSE /\ TRUE
                          /\ err' = err
             /\ IF ~HasQuiet(reqs)
-                  /\ (layer = "pool_batch" \/ \A k \in DOMAIN resps : resps[k].st \notin Errors)
                   THEN /\ delivered' = (         delivered \cup
                                         {[req |-> reqs[k].id, rep |-> resps[k]] :
                                             k \in {k \in DOMAIN resps : resps[k].st \notin Errors}})
@@ -778,6 +824,12 @@ BConsume == /\ pc["client"] = "BConsume"
                             reqs, resps, i, skew, cut, closingErr >>
 
 Finish == /\ pc["client"] = "Finish"
+          /\ IF Seeded("keep_on_parse_error") /\ layer # "single" /\ err # "none"
+                THEN /\ delivered' = (         delivered \cup
+                                      {[req |-> reqs[k].id, rep |-> resps[k]] :
+                                          k \in {k \in DOMAIN resps : resps[k].st \notin Errors}})
+                ELSE /\ TRUE
+                     /\ UNCHANGED delivered
           /\ IF ShouldClose(err)
                 THEN /\ wbuf' = <<>>
                      /\ c2s' = <<>>
@@ -786,8 +838,8 @@ Finish == /\ pc["client"] = "Finish"
                      /\ pc' = [pc EXCEPT !["client"] = "Loop"]
                 ELSE /\ pc' = [pc EXCEPT !["client"] = "Release"]
                      /\ UNCHANGED << wbuf, c2s, s2c, peerClosed >>
-          /\ UNCHANGED << nextId, ops, delivered, layer, reqs, resps, i, err, 
-                          skew, cut, closingErr >>
+          /\ UNCHANGED << nextId, ops, layer, reqs, resps, i, err, skew, cut, 
+                          closingErr >>
 
 Release == /\ pc["client"] = "Release"
            /\ TRUE
@@ -818,6 +870,11 @@ Serve == /\ pc["server"] = "Serve"
                                                      THEN /\ s2c' = Append(s2c, [for |-> r.id, st |-> st])
                                                      ELSE /\ TRUE
                                                           /\ s2c' = s2c
+                                             /\ UNCHANGED peerClosed
+                                          \/ /\ r.cmd = "mgb"
+                                             /\ c2s' = Tail(c2s)
+                                             /\ \E tl \in SplitTails:
+                                                  s2c' = s2c \o <<[for |-> r.id, st |-> "SPLIT"], [for |-> NoRequest, st |-> tl]>>
                                              /\ UNCHANGED peerClosed
                                           \/ /\ r.cmd # "mn"
                                              /\ c2s' = Tail(c2s)
@@ -864,9 +921,11 @@ BatchBound == Len(resps) <= Len(reqs)
 NoFalseReject == pc["client"] = "Finish" /\ err = "parse" => skew \/ cut
 
 \* A5: when the server answers a request with an error that closes the
-\* connection, the caller gets that error, not a parse error, unless a reply
-\* was cut short. (An error that keeps the connection, followed by stray
-\* bytes, does become a parse error: it is what closes the connection.)
+\* connection, and the stream was in step up to that reply, the caller gets
+\* that error, not a parse error, unless a reply was cut short. An error reply
+\* read after the stream went out of step is not known to be the request's
+\* own. (An error that keeps the connection, followed by stray bytes, does
+\* become a parse error: it is what closes the connection.)
 ErrorKept == pc["client"] = "Finish" /\ err = "parse" /\ closingErr => cut
 
 =============================================================================

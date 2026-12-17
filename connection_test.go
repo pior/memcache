@@ -597,6 +597,44 @@ func TestConnection_RejectsBytesLeftAfterReply(t *testing.T) {
 		assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
 	})
 
+	// memcached 1.6.39 follows the CLIENT_ERROR for an ms with too many flags
+	// with an ERROR for its value line, in the same read. The server's error
+	// must reach the caller: the connection is destroyed anyway.
+	t.Run("not after a reply that closes the connection", func(t *testing.T) {
+		const replies = "CLIENT_ERROR options flags too long\r\nERROR\r\n"
+		conn, _ := newMockConnection(replies)
+
+		var got error
+		err := conn.Execute(t.Context(), meta.NewRequest(meta.CmdSet, "k1", []byte("hi")), func(resp *meta.Response) { got = resp.Error })
+		require.NoError(t, err)
+		require.Error(t, got)
+		assert.Equal(t, "CLIENT_ERROR: options flags too long", got.Error())
+	})
+
+	t.Run("after a reply that keeps the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("SERVER_ERROR out of memory\r\n" + stray)
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) {}), &parseErr)
+	})
+
+	t.Run("not after a batch reply that closes the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("CLIENT_ERROR bad command line format\r\n" + "VA 2\r\nv2\r\n" + "MN\r\n" + stray)
+
+		resps, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1"), getReq("k2")})
+		require.NoError(t, err)
+		require.Error(t, resps[0].Error)
+		assert.Equal(t, "CLIENT_ERROR: bad command line format", resps[0].Error.Error())
+	})
+
+	t.Run("after a batch whose replies keep the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "SERVER_ERROR out of memory\r\n" + "MN\r\n" + stray)
+
+		_, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1"), getReq("k2")})
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+	})
+
 	t.Run("replies read one at a time are fine", func(t *testing.T) {
 		conn, _ := newMockConnection("VA 2\r\nv1\r\n", "VA 2\r\nv2\r\n")
 

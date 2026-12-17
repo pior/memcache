@@ -17,8 +17,8 @@
 (*   meta.ValidateResponse, meta.ShouldCloseConnection;                    *)
 (*   ServerPool.acquireHealthy's checkAlive probe (Buffered or readable);  *)
 (*   Connection.checkDrained (bytes already buffered after a reply fail    *)
-(*   the operation; bytes still in flight go unseen, so it may or may not  *)
-(*   fire).                                                                *)
+(*   the operation, unless a reply's error closes the connection anyway;   *)
+(*   bytes still in flight go unseen, so it may or may not fire).          *)
 (* The bufio.Writer is modelled (wbuf): requests written but not flushed  *)
 (* go out with the next flush. The bufio.Reader is not: s2c is everything *)
 (* the client can read.                                                    *)
@@ -161,6 +161,9 @@ ShouldClose(e) ==
       [] e = "eof"     -> TRUE
       [] e = "aborted" -> TRUE
 
+\* A reply in rs carries an error that closes the connection.
+ClosingReply(rs) == \E k \in DOMAIN rs : rs[k].st \in Errors /\ ShouldClose(ErrKind(rs[k].st))
+
 HasQuiet(rs) == \E k \in DOMAIN rs : rs[k].quiet
 
 \* checkExecutable: requests that cannot be matched to exactly one reply.
@@ -268,7 +271,15 @@ Loop:
                     err := "parse";
                 elsif r.st \in Errors then
                     \* resp.Error: fn runs, connErr is the protocol error.
-                    err := ErrKind(r.st);
+                    \* checkDrained is skipped when that error closes the
+                    \* connection anyway.
+                    with arrived \in BOOLEAN do
+                        if ~ShouldClose(ErrKind(r.st)) /\ arrived /\ s2c # <<>> then
+                            err := "parse";
+                        else
+                            err := ErrKind(r.st);
+                        end if;
+                    end with;
                 elsif r.st \notin Allowed(reqs[1].cmd) then
                     err := "parse"; \* meta.ValidateResponse
                 else
@@ -327,7 +338,7 @@ Loop:
                     goto Finish;
                 elsif r.st = "MN" then
                     with arrived \in BOOLEAN do
-                        if arrived /\ s2c # <<>> then
+                        if arrived /\ s2c # <<>> /\ ~ClosingReply(resps) then
                             err := "parse"; \* checkDrained
                             goto Finish;
                         else
@@ -556,7 +567,10 @@ SRead == /\ pc["client"] = "SRead"
                           THEN /\ err' = "parse"
                                /\ UNCHANGED delivered
                           ELSE /\ IF r.st \in Errors
-                                     THEN /\ err' = ErrKind(r.st)
+                                     THEN /\ \E arrived \in BOOLEAN:
+                                               IF ~ShouldClose(ErrKind(r.st)) /\ arrived /\ s2c' # <<>>
+                                                  THEN /\ err' = "parse"
+                                                  ELSE /\ err' = ErrKind(r.st)
                                           /\ UNCHANGED delivered
                                      ELSE /\ IF r.st \notin Allowed(reqs[1].cmd)
                                                 THEN /\ err' = "parse"
@@ -630,7 +644,7 @@ BRead == /\ pc["client"] = "BRead"
                                /\ resps' = resps
                           ELSE /\ IF r.st = "MN"
                                      THEN /\ \E arrived \in BOOLEAN:
-                                               IF arrived /\ s2c' # <<>>
+                                               IF arrived /\ s2c' # <<>> /\ ~ClosingReply(resps)
                                                   THEN /\ err' = "parse"
                                                        /\ pc' = [pc EXCEPT !["client"] = "Finish"]
                                                   ELSE /\ pc' = [pc EXCEPT !["client"] = "BCheck"]

@@ -151,8 +151,15 @@ func (c *Connection) execute(ctx context.Context, req *meta.Request, fn Response
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
 		return err
 	}
-	if err := c.checkDrained(); err != nil {
-		return err
+	// A reply whose error closes the connection may be followed by the
+	// server's answer to the rest of the request: memcached 1.6.39 and earlier
+	// follow the CLIENT_ERROR for an ms with too many flags with an ERROR for
+	// its value line. The connection is destroyed anyway, so those bytes are
+	// not a desync, and the caller must see the server's error.
+	if !meta.ShouldCloseConnection(c.response.Error) {
+		if err := c.checkDrained(); err != nil {
+			return err
+		}
 	}
 	fn(&c.response)
 	return nil
@@ -245,7 +252,6 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 	// pipelined requests that follow. The exception is an ms rejected with
 	// CLIENT_ERROR or ERROR, see abortsBatch.
 	responses := make([]*meta.Response, 0, len(reqs))
-	aborted := false
 
 	for {
 		// Extend deadline before each read to prevent cumulative timeout
@@ -281,14 +287,14 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 			for range len(reqs) - len(responses) {
 				responses = append(responses, &meta.Response{Error: ErrBatchAborted})
 			}
-			aborted = true
 			break
 		}
 	}
 
-	// An aborted batch leaves the rest of the stream unread on purpose; the
-	// rejected ms already gets the connection closed.
-	if !aborted {
+	// As in execute, bytes left behind only matter on a connection that goes
+	// back to the pool: a reply with a closing error gets it destroyed, and
+	// an aborted batch leaves the rest of the stream unread on purpose.
+	if !slices.ContainsFunc(responses, closesConnection) {
 		if err := c.checkDrained(); err != nil {
 			return responses, err
 		}
@@ -326,6 +332,10 @@ func abortsBatch(req *meta.Request, resp *meta.Response) bool {
 	}
 	_, ok := errors.AsType[*meta.GenericError](resp.Error)
 	return ok
+}
+
+func closesConnection(resp *meta.Response) bool {
+	return meta.ShouldCloseConnection(resp.Error)
 }
 
 // ExecuteStats implements the StatsExecutor interface.

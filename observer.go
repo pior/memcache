@@ -40,6 +40,10 @@ type OpResult struct {
 // metrics without coupling the core to any telemetry backend. Implementations
 // must be safe for concurrent use.
 //
+// An operation that fails before it is routed to a server is not observed:
+// one issued after Close (ErrClientClosed), or with no server to pick
+// (ErrNoServers).
+//
 // StartOp is called when an operation begins. It returns a context to use for
 // the operation — carrying, for example, a tracing span so downstream work
 // nests under it — and an ActiveOp whose End is called exactly once when the

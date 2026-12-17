@@ -86,8 +86,9 @@ func (e *GenericError) ShouldCloseConnection() bool {
 //
 // Common causes:
 //   - Empty key, key over 250 bytes, or key containing whitespace
+//   - A flag that does not start with an ASCII letter
 //   - CR/LF in a stats argument or a flag token (opaque, mode)
-//   - Opaque token over 32 bytes
+//   - Opaque token over MaxOpaqueLength (31) bytes
 type InvalidRequestError struct {
 	Message string
 }

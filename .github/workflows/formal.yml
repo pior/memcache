@@ -1,0 +1,43 @@
+name: Formal
+
+# The models take minutes, so a pull request runs them only when it touches
+# a model or the Go code one models (each spec's header names the functions).
+# go.mod is listed for puddle, whose behaviour the lifecycle model encodes.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    paths:
+    - 'formal/**'
+    - '.github/workflows/formal.yml'
+    - 'go.mod'
+    - 'client.go'
+    - 'commands.go'
+    - 'connection.go'
+    - 'pool_puddle.go'
+    - 'server_pool.go'
+    - 'server_pools.go'
+    - 'meta/errors.go'
+    - 'meta/reader.go'
+    - 'meta/request.go'
+    - 'meta/writer.go'
+
+jobs:
+  tlc:
+    name: TLA+ models
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '21'
+
+    # Checks the committed PlusCal translations, the models, and that every
+    # seeded mutant is still caught.
+    - name: Model-check
+      run: formal/tlc.sh check

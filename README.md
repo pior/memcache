@@ -391,7 +391,20 @@ on every PR), the client is validated with:
 ## Requirements
 
 - Go 1.26+
-- Memcached 1.6+ (with meta protocol support)
+- Memcached 1.6+ (with meta protocol support); **1.6.46 or later is
+  recommended**. Tested against 1.6.47.
+
+Older servers have bugs that can break the stream between client and server.
+The client guards against those it can see; the rest need the upgrade:
+
+| Server bug | Affected | What the client does |
+|---|---|---|
+| A rejected `ms` line runs its value as commands: more than 20 tokens | ≤ 1.6.39 | Reads nothing after that reply (a batch gives the rest `ErrBatchAborted`) and closes the connection. The value's commands have already run. |
+| The same, for a bad value size | ≤ 1.6.45 | Never sends one: it writes the exact size. |
+| The same, for a flag starting with a byte that is neither a letter nor a digit | all, including 1.6.47 | Rejects such a flag before sending. |
+| The key returned for a base64-key request is raw for an item the request created (`N`) | ≤ 1.6.45 | Rejects the reply and closes the connection. |
+| A flag sent without its token is read past the end of the line | ≤ 1.6.44 | Rejects such a flag before sending. |
+| `incr` on a value of spaces can return digits of a deleted value | ≤ 1.6.45 | Cannot detect it. |
 
 ## License
 

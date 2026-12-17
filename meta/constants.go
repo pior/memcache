@@ -42,10 +42,11 @@ const (
 	//   - FlagNoLRUBump (u): Don't update LRU or access time
 	//   - FlagRecache (R): Recache threshold in seconds - returns W if TTL below
 	//   - FlagVivify (N): Auto-create on miss with given TTL, returns W
+	//   - FlagCAS (C): With v, send the value only if the CAS differs (memcached 1.6.40+)
 	//
 	// Response statuses:
 	//   - VA <size>: Hit with value (when v flag used)
-	//   - HD: Hit without value (no v flag)
+	//   - HD: Hit without value (no v flag, or v and C with a matching CAS)
 	//   - EN: Miss
 	//
 	// Typical patterns:
@@ -149,6 +150,7 @@ const (
 	//   - FlagInitialValue (J): Initial value if auto-creating
 	//   - FlagVivify (N): Auto-create with given TTL if missing
 	//   - FlagTTL (T): Set/update TTL
+	//   - FlagCAS (C): Only apply if CAS matches, EX otherwise
 	//   - FlagReturnCAS (c): Return CAS value
 	//   - FlagReturnTTL (t): Return remaining TTL
 	//   - FlagReturnKey (k): Return key in response
@@ -348,7 +350,8 @@ const (
 const (
 	// FlagCAS is followed by uint64 token for compare-and-swap
 	// Format: C<cas_value>
-	// Returns EX on mismatch
+	// ms, md, ma: returns EX on mismatch
+	// mg with v: returns HD without the value on a match (memcached 1.6.40+)
 	FlagCAS FlagType = 'C'
 
 	// FlagExplicitCAS is followed by uint64 token to set explicit CAS value
@@ -466,8 +469,8 @@ const (
 	// MaxOpaqueLength is the maximum opaque token length in bytes.
 	// Tokens exceeding this return CLIENT_ERROR.
 	//
-	// The protocol document says 32 (references/meta-protocol.txt:134), but
-	// memcached 1.6.39 answers "CLIENT_ERROR opaque token too long" at 32 and
-	// accepts 31, so 31 is what a request may carry.
+	// The protocol document says 32 (memcached doc/protocol.txt, "Meta Get"),
+	// but memcached 1.6.39 answers "CLIENT_ERROR opaque token too long" at 32
+	// and accepts 31, so 31 is what a request may carry.
 	MaxOpaqueLength = 31
 )

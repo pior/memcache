@@ -32,6 +32,15 @@ var (
 	// many recent failures, or it is half-open and its probe quota is
 	// already in flight. See Config.Breaker.
 	ErrBreakerOpen = errors.New("memcache: circuit breaker open")
+
+	// ErrBatchAborted is the Response.Error of a batch request whose reply
+	// was never read. The server answered an earlier ms of the same batch
+	// with CLIENT_ERROR or ERROR, which can mean it rejected the command line
+	// before reading the data block and then ran the value as commands. The
+	// replies after that point may answer those commands instead of the
+	// batch, so none of them is read and the connection is closed. The
+	// request may or may not have been applied.
+	ErrBatchAborted = errors.New("memcache: batch aborted after the server rejected an ms request")
 )
 
 // Protocol error types, aliased from the meta package. An operation's failure

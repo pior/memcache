@@ -164,34 +164,67 @@ func TestConnection_ExecuteBatch_RejectsReplyTheCommandCannotProduce(t *testing.
 	assert.EqualError(t, err, "parse error: unexpected HD reply to mg")
 }
 
-// With quiet requests, response i does not necessarily answer request i, so
-// statuses are not checked. This is a documented limit: here the HD answers the
-// ms, and the quiet mg's miss was suppressed.
-func TestConnection_ExecuteBatch_QuietBatchStatusesAreNotChecked(t *testing.T) {
-	conn, _ := newMockConnection("HD\r\n", "MN\r\n")
-
-	reqs := []*meta.Request{
-		getReq("k1").AddQuiet(),
-		meta.NewRequest(meta.CmdSet, "k2", []byte("v")),
+// unframeableRequests are the requests Execute and ExecuteBatch cannot match
+// to exactly one single-line reply: a quiet request may get no reply at all,
+// an mn gets the same MN as the batch's end marker, and stats gets several
+// lines.
+func unframeableRequests() []struct {
+	name string
+	req  *meta.Request
+} {
+	return []struct {
+		name string
+		req  *meta.Request
+	}{
+		{"quiet mg", getReq("k1").AddQuiet()},
+		{"quiet ms", meta.NewRequest(meta.CmdSet, "k1", []byte("v")).AddQuiet()},
+		{"quiet md", meta.NewRequest(meta.CmdDelete, "k1", nil).AddQuiet()},
+		{"mn", meta.NewRequest(meta.CmdNoOp, "", nil)},
+		{"stats", &meta.Request{Command: meta.CmdStats}},
 	}
-	resps, err := conn.ExecuteBatch(context.Background(), reqs)
-	require.NoError(t, err)
-	require.Len(t, resps, 1)
-	assert.Equal(t, string(meta.StatusHD), string(resps[0].Status))
 }
 
-// With quiet requests, suppressed responses are legal: no count check.
-func TestConnection_ExecuteBatch_QuietSuppressedResponses(t *testing.T) {
-	conn, _ := newMockConnection("VA 2\r\nv1\r\n", "MN\r\n") // miss response suppressed
-
-	reqs := []*meta.Request{
-		getReq("k1").AddQuiet(),
-		getReq("k2").AddQuiet(),
-	}
-	resps, err := conn.ExecuteBatch(context.Background(), reqs)
+// assertConnectionUsable checks that conn still answers a request with the
+// next scripted reply, "VA 2\r\nv2\r\n": nothing was left on the stream.
+func assertConnectionUsable(t *testing.T, conn *Connection, mock *testutils.ConnectionMock) {
+	t.Helper()
+	var value string
+	err := conn.Execute(t.Context(), getReq("k2"), func(resp *meta.Response) { value = string(resp.Data) })
 	require.NoError(t, err)
-	require.Len(t, resps, 1)
-	assert.Equal(t, "v1", string(resps[0].Data))
+	assert.Equal(t, "v2", value)
+	assert.Equal(t, "mg k2 v\r\n", mock.GetWrittenRequest())
+}
+
+// Unframeable requests are rejected before anything is written, so the
+// connection stays in sync and usable.
+func TestConnection_RejectsUnframeableRequests(t *testing.T) {
+	for _, tt := range unframeableRequests() {
+		t.Run("Execute "+tt.name, func(t *testing.T) {
+			conn, mock := newMockConnection("VA 2\r\nv2\r\n")
+
+			called := false
+			err := conn.Execute(t.Context(), tt.req, func(*meta.Response) { called = true })
+
+			var invalidRequest *meta.InvalidRequestError
+			require.ErrorAs(t, err, &invalidRequest)
+			assert.False(t, called, "fn must not be called")
+			assert.Empty(t, mock.GetWrittenRequest(), "no bytes must reach the connection")
+			assertConnectionUsable(t, conn, mock)
+		})
+
+		t.Run("ExecuteBatch "+tt.name, func(t *testing.T) {
+			conn, mock := newMockConnection("VA 2\r\nv2\r\n")
+
+			resps, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k0"), tt.req})
+
+			var invalidRequest *meta.InvalidRequestError
+			require.ErrorAs(t, err, &invalidRequest)
+			assert.Nil(t, resps)
+			assert.Zero(t, conn.Writer.Buffered())
+			assert.Empty(t, mock.GetWrittenRequest(), "no bytes must reach the connection")
+			assertConnectionUsable(t, conn, mock)
+		})
+	}
 }
 
 // An invalid request anywhere in the batch must be rejected before any write.
@@ -396,4 +429,219 @@ func TestConnection_ExecuteBatch_DoesNotRearmAfterCancellation(t *testing.T) {
 
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Len(t, responses, 1)
+}
+
+// f5Batch is a batch whose ms memcached rejects before reading the data block
+// (up to 1.6.39 for more than 20 tokens): the server then runs the value as
+// commands. The ms carries 17 flags, as on the wire in the F5 probe.
+func f5Batch() []*meta.Request {
+	set := meta.NewRequest(meta.CmdSet, "k1", []byte("mg evil v\r\nmn"))
+	for range 17 {
+		set.AddTTL(0)
+	}
+	return []*meta.Request{getReq("k0"), set, getReq("k2")}
+}
+
+// f5Replies are memcached's replies to f5Batch when it rejects the ms line with
+// rejection: the value's commands answer before the real reply to k2.
+func f5Replies(rejection string) string {
+	return "VA 2\r\nv0\r\n" +
+		rejection +
+		"VA 4\r\nEVIL\r\n" + "MN\r\n" + // the value, run as commands
+		"VA 2\r\nv2\r\n" + "MN\r\n"
+}
+
+func TestConnection_ExecuteBatch_StopsAtRejectedSet(t *testing.T) {
+	rejections := []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{"CLIENT_ERROR", "CLIENT_ERROR options flags are too long\r\n", "CLIENT_ERROR: options flags are too long"},
+		{"ERROR", "ERROR\r\n", "ERROR"},
+	}
+
+	for _, tt := range rejections {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, _ := newMockConnection(f5Replies(tt.reply))
+
+			resps, err := conn.ExecuteBatch(t.Context(), f5Batch())
+			require.NoError(t, err)
+			require.Len(t, resps, 3)
+
+			assert.Equal(t, "v0", string(resps[0].Data), "a reply read before the rejection is kept")
+			require.Error(t, resps[1].Error)
+			assert.Equal(t, tt.want, resps[1].Error.Error())
+			assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+			assert.Empty(t, resps[2].Data, "the reply to the value's mg must not reach k2")
+			assert.True(t, meta.ShouldCloseConnection(resps[1].Error))
+		})
+	}
+
+	t.Run("rejected ms is the last request", func(t *testing.T) {
+		reqs := f5Batch()[:2]
+		conn, _ := newMockConnection("VA 2\r\nv0\r\n" + "CLIENT_ERROR bad command line format\r\n" + "VA 4\r\nEVIL\r\n" + "MN\r\n" + "MN\r\n")
+
+		resps, err := conn.ExecuteBatch(t.Context(), reqs)
+		require.NoError(t, err)
+		require.Len(t, resps, 2)
+		assert.Equal(t, "v0", string(resps[0].Data))
+		require.Error(t, resps[1].Error)
+		assert.Equal(t, "CLIENT_ERROR: bad command line format", resps[1].Error.Error())
+	})
+}
+
+// Only an ms can have its data block run as commands. An error reply to
+// another command, or SERVER_ERROR to an ms (sent after the data block was
+// read), leaves the stream in step, so the batch goes on.
+func TestConnection_ExecuteBatch_ErrorRepliesThatKeepTheBatch(t *testing.T) {
+	tests := []struct {
+		name  string
+		first *meta.Request
+		reply string
+	}{
+		{"CLIENT_ERROR to ma", meta.NewRequest(meta.CmdArithmetic, "k1", nil), "CLIENT_ERROR cannot increment or decrement non-numeric value\r\n"},
+		{"CLIENT_ERROR to mg", getReq("k1"), "CLIENT_ERROR bad command line format\r\n"},
+		{"ERROR to md", meta.NewRequest(meta.CmdDelete, "k1", nil), "ERROR\r\n"},
+		{"SERVER_ERROR to ms", meta.NewRequest(meta.CmdSet, "k1", []byte("x")), "SERVER_ERROR out of memory storing object\r\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, _ := newMockConnection(tt.reply + "VA 2\r\nv2\r\n" + "MN\r\n")
+
+			resps, err := conn.ExecuteBatch(t.Context(), []*meta.Request{tt.first, getReq("k2")})
+			require.NoError(t, err)
+			require.Len(t, resps, 2)
+			assert.Error(t, resps[0].Error)
+			assert.NoError(t, resps[1].Error)
+			assert.Equal(t, "v2", string(resps[1].Data))
+		})
+	}
+}
+
+// memcached 1.6.45 and earlier return the raw key, without b, for an item a
+// request created: a CRLF in the key splits the reply into several lines, and
+// the next request on the connection would read one of them as its reply.
+func TestConnection_Execute_RejectsRawKeyForBase64Request(t *testing.T) {
+	conn, _ := newMockConnection("HD ka b\r\nEN\r\nx\r\n", "VA 2\r\nv2\r\n")
+	req := meta.NewRequest(meta.CmdGet, "YSBiDQpFTg0KeA==", nil).AddBase64Key().AddReturnKey()
+
+	called := false
+	err := conn.Execute(t.Context(), req, func(*meta.Response) { called = true })
+
+	var parseErr *meta.ParseError
+	require.ErrorAs(t, err, &parseErr)
+	assert.True(t, meta.ShouldCloseConnection(err), "the rest of the split reply is still on the connection")
+	assert.False(t, called, "fn must not see a reply that is out of step")
+}
+
+// Bytes that arrive with a reply and belong to no request mean the stream is
+// out of step: the next operation would read them as its reply. Each case's
+// mock reply carries the stray bytes in the same read.
+func TestConnection_RejectsBytesLeftAfterReply(t *testing.T) {
+	const stray = "EN\r\n"
+
+	t.Run("Execute", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + stray)
+
+		called := false
+		err := conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) { called = true })
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+		assert.True(t, meta.ShouldCloseConnection(err))
+		assert.False(t, called, "fn must not see a reply from a stream that is out of step")
+	})
+
+	t.Run("ExecuteBatch", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "MN\r\n" + stray)
+
+		_, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1")})
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+	})
+
+	t.Run("a single byte", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "E")
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) {}), &parseErr)
+	})
+
+	t.Run("Ping", func(t *testing.T) {
+		conn, _ := newMockConnection("MN\r\n" + stray)
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Ping(t.Context()), &parseErr)
+	})
+
+	t.Run("ExecuteStats", func(t *testing.T) {
+		conn, _ := newMockConnection("STAT pid 1\r\nEND\r\n" + stray)
+
+		stats, err := conn.ExecuteStats(t.Context())
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+		assert.Nil(t, stats)
+	})
+
+	// The aborted batch leaves the value's replies unread on purpose: the
+	// rejected ms already gets the connection closed.
+	t.Run("aborted batch", func(t *testing.T) {
+		conn, _ := newMockConnection(f5Replies("CLIENT_ERROR options flags are too long\r\n"))
+
+		resps, err := conn.ExecuteBatch(t.Context(), f5Batch())
+		require.NoError(t, err)
+		assert.ErrorIs(t, resps[2].Error, ErrBatchAborted)
+	})
+
+	// memcached 1.6.39 follows the CLIENT_ERROR for an ms with too many flags
+	// with an ERROR for its value line, in the same read. The server's error
+	// must reach the caller: the connection is destroyed anyway.
+	t.Run("not after a reply that closes the connection", func(t *testing.T) {
+		const replies = "CLIENT_ERROR options flags too long\r\nERROR\r\n"
+		conn, _ := newMockConnection(replies)
+
+		var got error
+		err := conn.Execute(t.Context(), meta.NewRequest(meta.CmdSet, "k1", []byte("hi")), func(resp *meta.Response) { got = resp.Error })
+		require.NoError(t, err)
+		require.Error(t, got)
+		assert.Equal(t, "CLIENT_ERROR: options flags too long", got.Error())
+	})
+
+	t.Run("after a reply that keeps the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("SERVER_ERROR out of memory\r\n" + stray)
+
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, conn.Execute(t.Context(), getReq("k1"), func(*meta.Response) {}), &parseErr)
+	})
+
+	t.Run("not after a batch reply that closes the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("CLIENT_ERROR bad command line format\r\n" + "VA 2\r\nv2\r\n" + "MN\r\n" + stray)
+
+		resps, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1"), getReq("k2")})
+		require.NoError(t, err)
+		require.Error(t, resps[0].Error)
+		assert.Equal(t, "CLIENT_ERROR: bad command line format", resps[0].Error.Error())
+	})
+
+	t.Run("after a batch whose replies keep the connection", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n" + "SERVER_ERROR out of memory\r\n" + "MN\r\n" + stray)
+
+		_, err := conn.ExecuteBatch(t.Context(), []*meta.Request{getReq("k1"), getReq("k2")})
+		var parseErr *meta.ParseError
+		require.ErrorAs(t, err, &parseErr)
+	})
+
+	t.Run("replies read one at a time are fine", func(t *testing.T) {
+		conn, _ := newMockConnection("VA 2\r\nv1\r\n", "VA 2\r\nv2\r\n")
+
+		for _, want := range []string{"v1", "v2"} {
+			var got string
+			require.NoError(t, conn.Execute(t.Context(), getReq("k"), func(resp *meta.Response) { got = string(resp.Data) }))
+			assert.Equal(t, want, got)
+		}
+	})
 }

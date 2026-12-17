@@ -249,9 +249,14 @@ func (c *Config) setDefaults() {
 	}
 }
 
-// Client is a memcache client that implements the Querier interface using a connection pool.
+// Client is a memcache client that implements the Querier interface using a
+// connection pool.
+//
+// It embeds [Commands], so the operations of [Querier] — Get, Set, Delete,
+// Increment, MultiGet, … — are called directly on the client. The embedded
+// value is not exported: a client's command surface is fixed at construction.
 type Client struct {
-	*Commands // Single-key and pipelined multi-key operations
+	*commands // Single-key and pipelined multi-key operations, from [Commands]
 
 	servers Servers
 
@@ -285,7 +290,7 @@ func NewClient(servers Servers, config Config) *Client {
 		maintenanceDone: make(chan struct{}),
 	}
 
-	client.Commands = NewCommands(client)
+	client.commands = NewCommands(client)
 
 	// The background maintenance loop always runs: it reaps departed-server
 	// pools and enforces lifetime/idle limits on pools no traffic touches.
@@ -300,7 +305,15 @@ func NewClient(servers Servers, config Config) *Client {
 // Execute implements the Executor interface with automatic server routing.
 // See [ResponseFunc] for the contract: the response is only valid during the
 // fn call.
+//
+// A request without a key (flush_all) goes to the server the ServerSelector
+// picks for the empty key: one server, not all of them. This routing is not a
+// deliberate design decision and may change; use [Client.FlushAll] to flush
+// every server.
 func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc) (err error) {
+	if c.pools.isClosed() {
+		return ErrClientClosed
+	}
 	addr, err := c.selectServerForKey(req.Key)
 	if err != nil {
 		return err
@@ -337,8 +350,18 @@ func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc
 // Returns responses in the same order as requests.
 //
 // Responses are matched to requests by position, which requires every request
-// to produce a response: requests using the quiet flag are rejected. Use
-// Connection.ExecuteBatch directly for quiet pipelining.
+// to produce exactly one single-line reply: requests with the quiet flag, mn
+// and stats are rejected with an *InvalidRequestError before anything is
+// written (see Connection.ExecuteBatch).
+//
+// An ms answered with CLIENT_ERROR or ERROR ends its server's batch: the later
+// requests sent to that server get ErrBatchAborted as their Response.Error
+// (see Connection.ExecuteBatch).
+//
+// A request without a key (flush_all) goes to the server the ServerSelector
+// picks for the empty key: one server, not all of them. This routing is not a
+// deliberate design decision and may change; use [Client.FlushAll] to flush
+// every server.
 //
 // If any server batch fails, an error is returned and the responses are
 // discarded, including those from servers that succeeded.
@@ -346,10 +369,13 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 	if len(reqs) == 0 {
 		return nil, nil
 	}
+	if c.pools.isClosed() {
+		return nil, ErrClientClosed
+	}
 
 	for _, req := range reqs {
-		if req.HasFlag(meta.FlagQuiet) {
-			return nil, errors.New("memcache: quiet flag is not supported in ExecuteBatch: responses are matched to requests by position")
+		if err := checkExecutable(req); err != nil {
+			return nil, err
 		}
 	}
 
@@ -405,9 +431,9 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 				return
 			}
 
-			// Without quiet flags, Connection.ExecuteBatch guarantees one
-			// response per request; this is a defensive check so a bug can
-			// never surface as nil responses to the caller.
+			// Connection.ExecuteBatch guarantees one response per request;
+			// this is a defensive check so a bug can never surface as nil
+			// responses to the caller.
 			if len(responses) != len(b.indices) {
 				observedErr = &OpError{
 					Op:      OpBatch,
@@ -436,10 +462,11 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 }
 
 // Close closes the client and destroys all connections in all pools.
-// It is safe to call multiple times. Operations issued after Close fail.
-// Close stops the maintenance loop, waits for any in-flight pass to
-// finish, then blocks until in-flight operations return their
-// connections to the pools.
+// It is safe to call multiple times. Operations issued after Close fail with
+// ErrClientClosed. Close stops the maintenance loop, waits for any in-flight
+// pass to finish, then blocks until in-flight operations return their
+// connections to the pools. So Close must not be called from a ResponseFunc:
+// it would wait forever for the connection that callback holds.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		// Stop the maintenance goroutine and wait for it to exit, so no
@@ -575,6 +602,9 @@ type ServerStats struct {
 // Servers are flushed concurrently; a failure on any server is preserved and
 // all failures are combined with errors.Join.
 func (c *Client) FlushAll(ctx context.Context) error {
+	if c.pools.isClosed() {
+		return ErrClientClosed
+	}
 	servers := c.servers.List()
 	if len(servers) == 0 {
 		return ErrNoServers
@@ -631,6 +661,9 @@ func (c *Client) flushServer(ctx context.Context, addr string) error {
 // ("items", "slabs", "settings"), several for the ones that take parameters
 // ("cachedump", "1", "100").
 func (c *Client) Stats(ctx context.Context, args ...string) ([]ServerStats, error) {
+	if c.pools.isClosed() {
+		return nil, ErrClientClosed
+	}
 	servers := c.servers.List()
 	if len(servers) == 0 {
 		return nil, ErrNoServers

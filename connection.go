@@ -3,6 +3,7 @@ package memcache
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -84,6 +85,25 @@ func (c *Connection) setDeadline(ctx context.Context) (time.Time, error) {
 	return deadline, nil
 }
 
+// checkExecutable rejects the requests Execute and ExecuteBatch cannot frame.
+// Both read exactly one single-line reply per request, and ExecuteBatch ends
+// its pipeline with its own mn:
+//   - a quiet request may get no reply at all, so Execute would wait for the
+//     timeout and ExecuteBatch could not match replies to requests;
+//   - a caller's mn would answer with the same MN as the batch's end marker;
+//   - stats answers with several lines.
+func checkExecutable(req *meta.Request) error {
+	switch {
+	case req.Command == meta.CmdNoOp:
+		return &meta.InvalidRequestError{Message: "mn is not supported: the connection sends its own (use Connection.Ping for a health check)"}
+	case req.Command == meta.CmdStats:
+		return &meta.InvalidRequestError{Message: "stats is not supported: use ExecuteStats"}
+	case req.HasFlag(meta.FlagQuiet):
+		return &meta.InvalidRequestError{Message: "quiet flag is not supported: every request must get a reply"}
+	}
+	return nil
+}
+
 // Execute implements the Executor interface.
 // Executes a single request and calls fn with the decoded response.
 // The deadline is the earlier of the context deadline and now+defaultTimeout.
@@ -95,7 +115,18 @@ func (c *Connection) setDeadline(ctx context.Context) (time.Time, error) {
 // A reply the command cannot produce (see meta.ValidateResponse) means the
 // connection is out of sync: Execute returns a *meta.ParseError without
 // calling fn, since the reply answers a different request.
+//
+// Requests with the quiet flag, mn and stats are rejected with a
+// *meta.InvalidRequestError before anything is written: each must get
+// exactly one single-line reply. Use Ping and ExecuteStats instead.
 func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
+	if err := checkExecutable(req); err != nil {
+		return err
+	}
+	return c.execute(ctx, req, fn)
+}
+
+func (c *Connection) execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
 	// Set deadline from context or default timeout
 	deadline, err := c.setDeadline(ctx)
 	if err != nil {
@@ -120,7 +151,31 @@ func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn Response
 	if err := meta.ValidateResponse(req, &c.response); err != nil {
 		return err
 	}
+	// A reply whose error closes the connection may be followed by the
+	// server's answer to the rest of the request: memcached 1.6.39 and earlier
+	// follow the CLIENT_ERROR for an ms with too many flags with an ERROR for
+	// its value line. The connection is destroyed anyway, so those bytes are
+	// not a desync, and the caller must see the server's error.
+	if !meta.ShouldCloseConnection(c.response.Error) {
+		if err := c.checkDrained(); err != nil {
+			return err
+		}
+	}
 	fn(&c.response)
+	return nil
+}
+
+// checkDrained fails when bytes already sit in the read buffer after the reply
+// an operation waited for. memcached sends nothing unasked, so they mean the
+// stream is out of step: a reply split in two (such as a raw key with a CRLF,
+// from memcached before 1.6.46), or one the server or a proxy added. The bytes
+// would otherwise be read as the reply to the next operation on the
+// connection. This only sees bytes that arrived with the reply; later ones go
+// unnoticed until the next read.
+func (c *Connection) checkDrained() error {
+	if n := c.Reader.Buffered(); n > 0 {
+		return &meta.ParseError{Message: fmt.Sprintf("%d bytes left after the reply: the connection is out of step", n)}
+	}
 	return nil
 }
 
@@ -134,14 +189,19 @@ func (c *Connection) Execute(ctx context.Context, req *meta.Request, fn Response
 // Individual request errors are captured in Response.Error (protocol errors).
 // I/O errors or connection failures are returned as Go errors.
 //
-// If no request uses the quiet flag, the response count is guaranteed to match
-// the request count, and each response must be a reply its request's command
-// can produce (see meta.ValidateResponse); a mismatch of either is reported as
-// a *meta.ParseError since it means the connection is desynchronized. With
-// quiet requests, nominal responses are suppressed by the server, so fewer
-// responses than requests may be returned and the caller must correlate them
-// (e.g. with opaque tokens). Their statuses are then not checked: response i
-// does not necessarily answer request i.
+// A successful batch returns exactly one response per request, and response
+// i is a reply request i's command can produce (see meta.ValidateResponse); a
+// mismatch of either is reported as a *meta.ParseError since it means the
+// connection is desynchronized. Requests with the quiet flag, mn and stats
+// are rejected with a *meta.InvalidRequestError before anything is written,
+// as in Execute: the by-position matching needs exactly one single-line reply
+// per request.
+//
+// An ms answered with CLIENT_ERROR or ERROR ends the batch: the replies after
+// it are not read, and each later request gets ErrBatchAborted as its
+// Response.Error. Such a rejection can make the server run the ms value as
+// commands, whose replies would otherwise be taken for the later requests'.
+// The connection must then be closed, as after any CLIENT_ERROR.
 //
 // Deadline handling: The deadline is extended before reading each response to prevent
 // timeout due to cumulative time across multiple responses (inspired by Grafana PR #16).
@@ -152,13 +212,12 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 
 	// Validate all requests before writing anything, so a rejected request cannot
 	// leave earlier requests of the batch sitting in the write buffer.
-	hasQuiet := false
 	for _, req := range reqs {
-		if err := meta.ValidateRequest(req); err != nil {
+		if err := checkExecutable(req); err != nil {
 			return nil, err
 		}
-		if req.HasFlag(meta.FlagQuiet) {
-			hasQuiet = true
+		if err := meta.ValidateRequest(req); err != nil {
+			return nil, err
 		}
 	}
 
@@ -190,8 +249,8 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 
 	// Read responses until the NoOp marker. Protocol errors (stored in
 	// Response.Error) do not stop the loop: the server keeps processing the
-	// pipelined requests that follow, and stopping early would leave their
-	// responses unread on the connection.
+	// pipelined requests that follow. The exception is an ms rejected with
+	// CLIENT_ERROR or ERROR, see abortsBatch.
 	responses := make([]*meta.Response, 0, len(reqs))
 
 	for {
@@ -209,7 +268,8 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 			return responses, netconn.AttributeIOTimeout(ctx, deadline, err)
 		}
 
-		// Stop when we hit the NoOp marker (not part of the results)
+		// Stop at the end marker (not part of the results). No request of the
+		// batch is an mn (checkExecutable), so this MN can only be the marker.
 		if resp.Status == meta.StatusMN {
 			break
 		}
@@ -222,22 +282,60 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		}
 
 		responses = append(responses, &resp)
+
+		if abortsBatch(reqs[len(responses)-1], &resp) {
+			for range len(reqs) - len(responses) {
+				responses = append(responses, &meta.Response{Error: ErrBatchAborted})
+			}
+			break
+		}
 	}
 
-	if !hasQuiet {
-		if len(responses) != len(reqs) {
-			return responses, &meta.ParseError{
-				Message: fmt.Sprintf("received %d responses for %d requests in batch", len(responses), len(reqs)),
-			}
+	// As in execute, bytes left behind only matter on a connection that goes
+	// back to the pool: a reply with a closing error gets it destroyed, and
+	// an aborted batch leaves the rest of the stream unread on purpose.
+	if !slices.ContainsFunc(responses, closesConnection) {
+		if err := c.checkDrained(); err != nil {
+			return responses, err
 		}
-		for i, resp := range responses {
-			if err := meta.ValidateResponse(reqs[i], resp); err != nil {
-				return responses, err
-			}
+	}
+
+	if len(responses) != len(reqs) {
+		return responses, &meta.ParseError{
+			Message: fmt.Sprintf("received %d responses for %d requests in batch", len(responses), len(reqs)),
+		}
+	}
+	for i, resp := range responses {
+		if err := meta.ValidateResponse(reqs[i], resp); err != nil {
+			return responses, err
 		}
 	}
 
 	return responses, nil
+}
+
+// abortsBatch reports whether resp, the reply to req, makes the rest of the
+// batch's replies untrustworthy. memcached answers an ms with CLIENT_ERROR or
+// ERROR when it rejects the command line, and some of those rejections happen
+// before it reads the data block: up to 1.6.39 for a line of more than 20
+// tokens, and still for a flag that starts with a byte that is neither a
+// letter nor a digit. The server then runs the value as command lines, and
+// their replies would be matched to the requests that follow. The other
+// commands carry no data block, so an error reply to them leaves the stream
+// in step, and SERVER_ERROR on an ms comes after the data block was read.
+func abortsBatch(req *meta.Request, resp *meta.Response) bool {
+	if req.Command != meta.CmdSet {
+		return false
+	}
+	if _, ok := errors.AsType[*meta.ClientError](resp.Error); ok {
+		return true
+	}
+	_, ok := errors.AsType[*meta.GenericError](resp.Error)
+	return ok
+}
+
+func closesConnection(resp *meta.Response) bool {
+	return meta.ShouldCloseConnection(resp.Error)
 }
 
 // ExecuteStats implements the StatsExecutor interface.
@@ -281,6 +379,9 @@ func (c *Connection) ExecuteStats(ctx context.Context, args ...string) (map[stri
 	if err != nil {
 		return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 	}
+	if err := c.checkDrained(); err != nil {
+		return nil, err
+	}
 
 	return stats, nil
 }
@@ -292,7 +393,7 @@ func (c *Connection) Ping(ctx context.Context) error {
 	req := meta.NewRequest(meta.CmdNoOp, "", nil)
 
 	var status meta.StatusType
-	if err := c.Execute(ctx, req, func(resp *meta.Response) { status = resp.Status }); err != nil {
+	if err := c.execute(ctx, req, func(resp *meta.Response) { status = resp.Status }); err != nil {
 		return err
 	}
 	if status != meta.StatusMN {

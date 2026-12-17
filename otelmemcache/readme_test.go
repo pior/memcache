@@ -20,9 +20,10 @@ import (
 // The README's Go snippets are type-checked here, in the one module that can
 // import every package they use. A snippet is a fragment: it is wrapped in a
 // function, with the names the README leaves implicit (servers, client, ctx,
-// tracerProvider) declared around it, and a snippet that is a struct field
-// (`Breaker: ...,`) is placed in a memcache.Config literal. Unused variables
-// and imports are soft errors and are ignored.
+// tracerProvider, and the application functions a snippet calls) declared
+// around it, and a snippet that is a struct field (`Breaker: ...,`) is placed
+// in a memcache.Config literal. Unused variables and imports are soft errors
+// and are ignored.
 
 var (
 	readmeGoBlock   = regexp.MustCompile("(?ms)^```go\n(.*?)^```")
@@ -49,6 +50,10 @@ var (
 	client         *memcache.Client
 	ctx            context.Context
 	tracerProvider trace.TracerProvider
+
+	use                func(key string, value []byte)
+	loadAndCache       func(key string)
+	loadWithoutCaching func(key string)
 )
 `
 

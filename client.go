@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -363,8 +365,14 @@ func (c *Client) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc
 // deliberate design decision and may change; use [Client.FlushAll] to flush
 // every server.
 //
-// If any server batch fails, an error is returned and the responses are
-// discarded, including those from servers that succeeded.
+// A server's batch can fail on its own (dial, timeout, breaker open, a stream
+// out of step) without taking the others down. Once the requests are routed,
+// the result always holds one response per request: the server's reply, or,
+// for each request sent to a failed server, a placeholder whose Error is that
+// server's *OpError. The returned error then joins one *OpError per failed
+// server. A write without a reply may or may not have been applied. The
+// failures found before anything is sent (a closed client, an invalid request,
+// no server to route to) return nil responses.
 func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*meta.Response, error) {
 	if len(reqs) == 0 {
 		return nil, nil
@@ -373,8 +381,13 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 		return nil, ErrClientClosed
 	}
 
+	// Reject every invalid request before any server batch is sent: once one
+	// is, the batch can no longer fail as a whole.
 	for _, req := range reqs {
 		if err := checkExecutable(req); err != nil {
+			return nil, err
+		}
+		if err := meta.ValidateRequest(req); err != nil {
 			return nil, err
 		}
 	}
@@ -384,6 +397,7 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 		serverAddr string
 		reqs       []*meta.Request
 		indices    []int // original indices in reqs slice
+		err        error // set by the batch's goroutine when it fails
 	}
 
 	serverBatches := make(map[string]*serverBatch)
@@ -407,8 +421,6 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 
 	// Execute batches concurrently per server
 	var wg sync.WaitGroup
-	errChan := make(chan error, len(serverBatches))
-
 	for _, b := range serverBatches {
 		wg.Go(func() {
 			bctx, op := c.config.Observer.StartOp(ctx, OpInfo{Op: OpBatch, Address: b.serverAddr, Requests: len(b.reqs)})
@@ -418,8 +430,8 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			// Get pool for this server
 			sp, err := c.getPoolForServer(b.serverAddr)
 			if err != nil {
-				observedErr = err
-				errChan <- err
+				b.err = &OpError{Op: OpBatch, Address: b.serverAddr, Err: err}
+				observedErr = b.err
 				return
 			}
 
@@ -427,7 +439,7 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			responses, err := sp.ExecuteBatch(bctx, b.reqs)
 			observedErr = observedBatchError(responses, err)
 			if err != nil {
-				errChan <- err
+				b.err = err
 				return
 			}
 
@@ -435,12 +447,12 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			// this is a defensive check so a bug can never surface as nil
 			// responses to the caller.
 			if len(responses) != len(b.indices) {
-				observedErr = &OpError{
+				b.err = &OpError{
 					Op:      OpBatch,
 					Address: b.serverAddr,
 					Err:     fmt.Errorf("received %d responses for %d requests", len(responses), len(b.indices)),
 				}
-				errChan <- observedErr
+				observedErr = b.err
 				return
 			}
 
@@ -449,16 +461,28 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 			}
 		})
 	}
-
 	wg.Wait()
-	close(errChan)
 
-	// Check for errors
-	if err := <-errChan; err != nil {
-		return nil, err
+	var failed []*serverBatch
+	for _, b := range serverBatches {
+		if b.err != nil {
+			failed = append(failed, b)
+		}
+	}
+	if len(failed) == 0 {
+		return results, nil
 	}
 
-	return results, nil
+	// Sorted, so the joined error reads the same from one call to the next.
+	slices.SortFunc(failed, func(a, b *serverBatch) int { return strings.Compare(a.serverAddr, b.serverAddr) })
+	errs := make([]error, len(failed))
+	for i, b := range failed {
+		errs[i] = b.err
+		for _, idx := range b.indices {
+			results[idx] = &meta.Response{Error: b.err}
+		}
+	}
+	return results, errors.Join(errs...)
 }
 
 // Close closes the client and destroys all connections in all pools.

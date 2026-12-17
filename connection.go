@@ -201,6 +201,10 @@ func (c *Connection) checkDrained() error {
 // Individual request errors are captured in Response.Error (protocol errors).
 // I/O errors or connection failures are returned as Go errors.
 //
+// On any error the responses are nil, even those read before it: the error
+// can mean the stream is out of step, and a reply read before the failure was
+// not validated yet, so none is known to belong to its request.
+//
 // A successful batch returns exactly one response per request, and response
 // i is a reply request i's command can produce (see meta.ValidateResponse); a
 // mismatch of either is reported as a *meta.ParseError since it means the
@@ -270,14 +274,13 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		// This is critical for large batches - each response gets a full timeout window
 		deadline, err = c.setDeadline(ctx)
 		if err != nil {
-			return responses, err
+			return nil, err
 		}
 
 		// A fresh Response per iteration: the caller owns them, see the doc.
 		var resp meta.Response
 		if err := meta.ReadResponse(c.Reader, &resp); err != nil {
-			// Return responses collected so far
-			return responses, netconn.AttributeIOTimeout(ctx, deadline, err)
+			return nil, netconn.AttributeIOTimeout(ctx, deadline, err)
 		}
 
 		// Stop at the end marker (not part of the results). No request of the
@@ -290,7 +293,7 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 		// of sync. Report it without adding the extra response, so the
 		// returned slice never exceeds one response per request.
 		if len(responses) == len(reqs) {
-			return responses, &meta.ParseError{Message: "received more responses than requests in batch"}
+			return nil, &meta.ParseError{Message: "received more responses than requests in batch"}
 		}
 
 		responses = append(responses, &resp)
@@ -308,18 +311,18 @@ func (c *Connection) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]
 	// an aborted batch leaves the rest of the stream unread on purpose.
 	if !slices.ContainsFunc(responses, closesConnection) {
 		if err := c.checkDrained(); err != nil {
-			return responses, err
+			return nil, err
 		}
 	}
 
 	if len(responses) != len(reqs) {
-		return responses, &meta.ParseError{
+		return nil, &meta.ParseError{
 			Message: fmt.Sprintf("received %d responses for %d requests in batch", len(responses), len(reqs)),
 		}
 	}
 	for i, resp := range responses {
 		if err := meta.ValidateResponse(reqs[i], resp); err != nil {
-			return responses, err
+			return nil, err
 		}
 	}
 

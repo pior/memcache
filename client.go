@@ -87,11 +87,11 @@ type Config struct {
 	//     MaxConnLifetime/MaxConnIdleTime, so limits are enforced even on a pool
 	//     no operations are flowing through (checkout/return also enforce them,
 	//     but that needs traffic to act);
-	//   - reaps the pool of any server absent from the server set for
-	//     reapAfterMissedPasses consecutive passes, so a client against a
-	//     dynamic server set (e.g. Kubernetes endpoints) does not accumulate a
-	//     pool — with its idle connections and its circuit breaker — for every
-	//     address it ever routed to.
+	//   - reaps the pool of any server absent from the server set for two
+	//     consecutive passes, so a client against a dynamic server set (e.g.
+	//     Kubernetes endpoints) does not accumulate a pool — with its idle
+	//     connections and its circuit breaker — for every address it ever
+	//     routed to.
 	//
 	// The interval is the resolution of this maintenance, not a deadline, so a
 	// longer period trades promptness for a bit less background work: an idle
@@ -99,7 +99,7 @@ type Config struct {
 	// pass (or the next operation routed to it); a connection past its
 	// lifetime/idle limit on an otherwise idle pool is pruned that much later;
 	// and a departed server's pool — its connections and breaker — survives up
-	// to reapAfterMissedPasses of these intervals before being reclaimed. Pick
+	// to two of these intervals before being reclaimed. Pick
 	// the period against how fast your server set churns and how long you can
 	// tolerate a dropped idle connection lingering; the default is a good
 	// starting point. A period long enough to matter against a churning set

@@ -11,6 +11,8 @@ import (
 // momentarily missing a live server — destroy a healthy warm pool; the grace
 // also keeps the race with in-flight operations (which hold a pool fetched
 // from a snapshot taken moments earlier) vanishingly rare.
+//
+// Config.MaintenanceInterval states this number in words: update it there too.
 const reapAfterMissedPasses = 2
 
 // serverPools owns the per-address ServerPool map and its lifecycle: lazy

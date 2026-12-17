@@ -36,9 +36,24 @@ Read in `jackc/puddle/v2` v2.2.2 (`pool.go`):
 
 Before the model was written, reading the code for it showed that `B3` failed:
 the client routed before checking whether it was closed, so after `Close` an
-empty server list answered `ErrNoServers`. The `serverpools` model did not see
-it because it does not model routing. The fix (an atomic flag checked first by
-every entry point) is modelled; the `route_first` mutant restores the old order.
+empty server list answered `ErrNoServers`. The `serverpools` model this one
+replaces did not see it because it did not model routing. The fix (an atomic
+flag checked first by every entry point) is modelled; the `route_first` mutant
+restores the old order.
+
+## The serverpools model it replaces
+
+`serverpools` modelled `getOrCreate` and `closeAll` alone. Its two mutants:
+
+- `no_recheck` (the slow path skips the closed check under the write lock)
+  moved here and is caught by `NoLeak`: the pool it creates is never closed.
+  Go tests cannot reach it: the window is between the read lock and the write
+  lock.
+- `exists_before_closed` (the fast path hands out a pool from the map before
+  checking closed) breaks no property here: the entry check answers every
+  operation issued after `Close`, and one that overlaps `Close` may get
+  `ErrPoolClosed` anyway. It only changes which error such an operation gets.
+  `TestServerPools_AfterCloseAll` keeps that order.
 
 `Close` must not be called from a `ResponseFunc`: it waits for every
 checked-out connection, including the one the callback holds. The model does

@@ -33,6 +33,7 @@
 (*   "no_wait_maintenance" Close does not wait for the maintenance loop    *)
 (*   "leak_on_panic"       a panicking ResponseFunc leaks the slot         *)
 (*   "reap_without_close"  reaped pools are forgotten but not closed       *)
+(*   "no_recheck"          getOrCreate's slow path skips the closed check  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -46,7 +47,7 @@ CONSTANTS
     Mutant          \* a set of seeded bugs, see above
 
 MutantNames == {"route_first", "reap_after_one", "no_wait_maintenance",
-                "leak_on_panic", "reap_without_close"}
+                "leak_on_panic", "reap_without_close", "no_recheck"}
 ASSUME Mutant \subseteq MutantNames
 
 Seeded(m) == m \in Mutant
@@ -83,7 +84,6 @@ variables
     byAddr = [a \in Addrs |-> NoPool],  \* serverPools.byAddr (pool ids)
     missed = [a \in Addrs |-> 0],       \* poolEntry.missedPasses
     regClosed = FALSE,                  \* serverPools.closed
-    closedEarly = FALSE,                \* serverPools.closedEarly
     pools = <<>>,                       \* every pool ever created, by id
     stop = FALSE,                       \* stopMaintenance closed
     maintDone = FALSE,                  \* maintenanceDone closed
@@ -107,7 +107,7 @@ OLoop:
         n := n + 1;
         afterClose := closeDone;
         attempts := 0;
-        if closedEarly /\ ~Seeded("route_first") then
+        if regClosed /\ ~Seeded("route_first") then
             result := "clientclosed";
             goto ODone;
         end if;
@@ -130,7 +130,7 @@ OLoop:
         end if;
     OSlow:
         \* getOrCreate, write lock.
-        if regClosed then
+        if regClosed /\ ~Seeded("no_recheck") then
             result := "clientclosed";
             goto ODone;
         elsif byAddr[addr] # NoPool then
@@ -258,7 +258,6 @@ C2:
 C3:
     \* closeAll, then closePools.
     regClosed := TRUE;
-    closedEarly := TRUE;
     toClose := {byAddr[a] : a \in InMap};
     pools := [p \in DOMAIN pools |->
                  IF p \in {byAddr[a] : a \in InMap} THEN Shut(pools[p]) ELSE pools[p]];
@@ -282,8 +281,8 @@ end process;
 
 end algorithm; *)
 \* BEGIN TRANSLATION
-VARIABLES live, byAddr, missed, regClosed, closedEarly, pools, stop, 
-          maintDone, closeDone, ghostMiss, badAfterClose, earlyReap, pc
+VARIABLES live, byAddr, missed, regClosed, pools, stop, maintDone, closeDone, 
+          ghostMiss, badAfterClose, earlyReap, pc
 
 (* define statement *)
 InMap == {a \in Addrs : byAddr[a] # NoPool}
@@ -291,10 +290,10 @@ InMap == {a \in Addrs : byAddr[a] # NoPool}
 VARIABLES addr, pid, result, afterClose, attempts, n, snap, departed, passes, 
           toClose, changes
 
-vars == << live, byAddr, missed, regClosed, closedEarly, pools, stop, 
-           maintDone, closeDone, ghostMiss, badAfterClose, earlyReap, pc, 
-           addr, pid, result, afterClose, attempts, n, snap, departed, passes, 
-           toClose, changes >>
+vars == << live, byAddr, missed, regClosed, pools, stop, maintDone, closeDone, 
+           ghostMiss, badAfterClose, earlyReap, pc, addr, pid, result, 
+           afterClose, attempts, n, snap, departed, passes, toClose, changes
+        >>
 
 ProcSet == (OpProcs) \cup {"maint"} \cup {"closer"} \cup {"discovery"}
 
@@ -303,7 +302,6 @@ Init == (* Global variables *)
         /\ byAddr = [a \in Addrs |-> NoPool]
         /\ missed = [a \in Addrs |-> 0]
         /\ regClosed = FALSE
-        /\ closedEarly = FALSE
         /\ pools = <<>>
         /\ stop = FALSE
         /\ maintDone = FALSE
@@ -335,25 +333,25 @@ OLoop(self) == /\ pc[self] = "OLoop"
                /\ IF n[self] < NOps
                      THEN /\ pc' = [pc EXCEPT ![self] = "OStart"]
                      ELSE /\ pc' = [pc EXCEPT ![self] = "Done"]
-               /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                               pools, stop, maintDone, closeDone, ghostMiss, 
-                               badAfterClose, earlyReap, addr, pid, result, 
-                               afterClose, attempts, n, snap, departed, passes, 
-                               toClose, changes >>
+               /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                               maintDone, closeDone, ghostMiss, badAfterClose, 
+                               earlyReap, addr, pid, result, afterClose, 
+                               attempts, n, snap, departed, passes, toClose, 
+                               changes >>
 
 OStart(self) == /\ pc[self] = "OStart"
                 /\ n' = [n EXCEPT ![self] = n[self] + 1]
                 /\ afterClose' = [afterClose EXCEPT ![self] = closeDone]
                 /\ attempts' = [attempts EXCEPT ![self] = 0]
-                /\ IF closedEarly /\ ~Seeded("route_first")
+                /\ IF regClosed /\ ~Seeded("route_first")
                       THEN /\ result' = [result EXCEPT ![self] = "clientclosed"]
                            /\ pc' = [pc EXCEPT ![self] = "ODone"]
                       ELSE /\ pc' = [pc EXCEPT ![self] = "ORoute"]
                            /\ UNCHANGED result
-                /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                                pools, stop, maintDone, closeDone, ghostMiss, 
-                                badAfterClose, earlyReap, addr, pid, snap, 
-                                departed, passes, toClose, changes >>
+                /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                                maintDone, closeDone, ghostMiss, badAfterClose, 
+                                earlyReap, addr, pid, snap, departed, passes, 
+                                toClose, changes >>
 
 ORoute(self) == /\ pc[self] = "ORoute"
                 /\ IF live = {}
@@ -364,11 +362,10 @@ ORoute(self) == /\ pc[self] = "ORoute"
                                 addr' = [addr EXCEPT ![self] = a]
                            /\ pc' = [pc EXCEPT ![self] = "OFast"]
                            /\ UNCHANGED result
-                /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                                pools, stop, maintDone, closeDone, ghostMiss, 
-                                badAfterClose, earlyReap, pid, afterClose, 
-                                attempts, n, snap, departed, passes, toClose, 
-                                changes >>
+                /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                                maintDone, closeDone, ghostMiss, badAfterClose, 
+                                earlyReap, pid, afterClose, attempts, n, snap, 
+                                departed, passes, toClose, changes >>
 
 OFast(self) == /\ pc[self] = "OFast"
                /\ IF regClosed
@@ -381,14 +378,13 @@ OFast(self) == /\ pc[self] = "OFast"
                                 ELSE /\ pc' = [pc EXCEPT ![self] = "OSlow"]
                                      /\ pid' = pid
                           /\ UNCHANGED result
-               /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                               pools, stop, maintDone, closeDone, ghostMiss, 
-                               badAfterClose, earlyReap, addr, afterClose, 
-                               attempts, n, snap, departed, passes, toClose, 
-                               changes >>
+               /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                               maintDone, closeDone, ghostMiss, badAfterClose, 
+                               earlyReap, addr, afterClose, attempts, n, snap, 
+                               departed, passes, toClose, changes >>
 
 OSlow(self) == /\ pc[self] = "OSlow"
-               /\ IF regClosed
+               /\ IF regClosed /\ ~Seeded("no_recheck")
                      THEN /\ result' = [result EXCEPT ![self] = "clientclosed"]
                           /\ pc' = [pc EXCEPT ![self] = "ODone"]
                           /\ UNCHANGED << byAddr, missed, pools, pid >>
@@ -401,10 +397,10 @@ OSlow(self) == /\ pc[self] = "OSlow"
                                      /\ missed' = [missed EXCEPT ![addr[self]] = 0]
                           /\ pc' = [pc EXCEPT ![self] = "OAcquire"]
                           /\ UNCHANGED result
-               /\ UNCHANGED << live, regClosed, closedEarly, stop, maintDone, 
-                               closeDone, ghostMiss, badAfterClose, earlyReap, 
-                               addr, afterClose, attempts, n, snap, departed, 
-                               passes, toClose, changes >>
+               /\ UNCHANGED << live, regClosed, stop, maintDone, closeDone, 
+                               ghostMiss, badAfterClose, earlyReap, addr, 
+                               afterClose, attempts, n, snap, departed, passes, 
+                               toClose, changes >>
 
 OAcquire(self) == /\ pc[self] = "OAcquire"
                   /\ pools[pid[self]].total < MaxConns \/ pools[pid[self]].idle > 0
@@ -416,8 +412,8 @@ OAcquire(self) == /\ pc[self] = "OAcquire"
                              /\ attempts' = [attempts EXCEPT ![self] = attempts[self] + 1]
                              /\ pc' = [pc EXCEPT ![self] = "OCheck"]
                              /\ UNCHANGED result
-                  /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                                  stop, maintDone, closeDone, ghostMiss, 
+                  /\ UNCHANGED << live, byAddr, missed, regClosed, stop, 
+                                  maintDone, closeDone, ghostMiss, 
                                   badAfterClose, earlyReap, addr, pid, 
                                   afterClose, n, snap, departed, passes, 
                                   toClose, changes >>
@@ -431,11 +427,11 @@ OCheck(self) == /\ pc[self] = "OCheck"
                                  /\ pc' = [pc EXCEPT ![self] = "OAcquire"]
                       ELSE /\ pc' = [pc EXCEPT ![self] = "OUse"]
                            /\ pools' = pools
-                /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                                stop, maintDone, closeDone, ghostMiss, 
-                                badAfterClose, earlyReap, addr, pid, result, 
-                                afterClose, attempts, n, snap, departed, 
-                                passes, toClose, changes >>
+                /\ UNCHANGED << live, byAddr, missed, regClosed, stop, 
+                                maintDone, closeDone, ghostMiss, badAfterClose, 
+                                earlyReap, addr, pid, result, afterClose, 
+                                attempts, n, snap, departed, passes, toClose, 
+                                changes >>
 
 OUse(self) == /\ pc[self] = "OUse"
               /\ \/ /\ pools' = [pools EXCEPT ![pid[self]] = Give(pools[pid[self]], FALSE)]
@@ -448,11 +444,10 @@ OUse(self) == /\ pc[self] = "OUse"
                           ELSE /\ pools' = [pools EXCEPT ![pid[self]] = Give(pools[pid[self]], TRUE)]
                                /\ result' = [result EXCEPT ![self] = "panic"]
               /\ pc' = [pc EXCEPT ![self] = "ODone"]
-              /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                              stop, maintDone, closeDone, ghostMiss, 
-                              badAfterClose, earlyReap, addr, pid, afterClose, 
-                              attempts, n, snap, departed, passes, toClose, 
-                              changes >>
+              /\ UNCHANGED << live, byAddr, missed, regClosed, stop, maintDone, 
+                              closeDone, ghostMiss, badAfterClose, earlyReap, 
+                              addr, pid, afterClose, attempts, n, snap, 
+                              departed, passes, toClose, changes >>
 
 ODone(self) == /\ pc[self] = "ODone"
                /\ IF afterClose[self] /\ result[self] # "clientclosed"
@@ -465,10 +460,9 @@ ODone(self) == /\ pc[self] = "ODone"
                /\ afterClose' = [afterClose EXCEPT ![self] = FALSE]
                /\ attempts' = [attempts EXCEPT ![self] = 0]
                /\ pc' = [pc EXCEPT ![self] = "OLoop"]
-               /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, 
-                               pools, stop, maintDone, closeDone, ghostMiss, 
-                               earlyReap, n, snap, departed, passes, toClose, 
-                               changes >>
+               /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                               maintDone, closeDone, ghostMiss, earlyReap, n, 
+                               snap, departed, passes, toClose, changes >>
 
 op(self) == OLoop(self) \/ OStart(self) \/ ORoute(self) \/ OFast(self)
                \/ OSlow(self) \/ OAcquire(self) \/ OCheck(self)
@@ -478,8 +472,8 @@ MLoop == /\ pc["maint"] = "MLoop"
          /\ IF passes < MaxPasses
                THEN /\ pc' = [pc EXCEPT !["maint"] = "MTick"]
                ELSE /\ pc' = [pc EXCEPT !["maint"] = "MDone"]
-         /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                         stop, maintDone, closeDone, ghostMiss, badAfterClose, 
+         /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                         maintDone, closeDone, ghostMiss, badAfterClose, 
                          earlyReap, addr, pid, result, afterClose, attempts, n, 
                          snap, departed, passes, toClose, changes >>
 
@@ -490,8 +484,8 @@ MTick == /\ pc["maint"] = "MTick"
             \/ /\ passes' = passes + 1
                /\ snap' = live
                /\ pc' = [pc EXCEPT !["maint"] = "MReap"]
-         /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                         stop, maintDone, closeDone, ghostMiss, badAfterClose, 
+         /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                         maintDone, closeDone, ghostMiss, badAfterClose, 
                          earlyReap, addr, pid, result, afterClose, attempts, n, 
                          departed, toClose, changes >>
 
@@ -513,10 +507,9 @@ MReap == /\ pc["maint"] = "MReap"
                     /\ UNCHANGED << byAddr, missed, ghostMiss, earlyReap, 
                                     departed >>
          /\ pc' = [pc EXCEPT !["maint"] = "MClose"]
-         /\ UNCHANGED << live, regClosed, closedEarly, pools, stop, maintDone, 
-                         closeDone, badAfterClose, addr, pid, result, 
-                         afterClose, attempts, n, snap, passes, toClose, 
-                         changes >>
+         /\ UNCHANGED << live, regClosed, pools, stop, maintDone, closeDone, 
+                         badAfterClose, addr, pid, result, afterClose, 
+                         attempts, n, snap, passes, toClose, changes >>
 
 MClose == /\ pc["maint"] = "MClose"
           /\ IF ~Seeded("reap_without_close")
@@ -525,17 +518,17 @@ MClose == /\ pc["maint"] = "MClose"
                 ELSE /\ TRUE
                      /\ pools' = pools
           /\ pc' = [pc EXCEPT !["maint"] = "MWait"]
-          /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, stop, 
-                          maintDone, closeDone, ghostMiss, badAfterClose, 
-                          earlyReap, addr, pid, result, afterClose, attempts, 
-                          n, snap, departed, passes, toClose, changes >>
+          /\ UNCHANGED << live, byAddr, missed, regClosed, stop, maintDone, 
+                          closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                          pid, result, afterClose, attempts, n, snap, departed, 
+                          passes, toClose, changes >>
 
 MWait == /\ pc["maint"] = "MWait"
          /\ Seeded("reap_without_close") \/ \A p \in departed : pools[p].out = 0
          /\ departed' = {}
          /\ pc' = [pc EXCEPT !["maint"] = "MIdle"]
-         /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                         stop, maintDone, closeDone, ghostMiss, badAfterClose, 
+         /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                         maintDone, closeDone, ghostMiss, badAfterClose, 
                          earlyReap, addr, pid, result, afterClose, attempts, n, 
                          snap, passes, toClose, changes >>
 
@@ -547,42 +540,41 @@ MIdle == /\ pc["maint"] = "MIdle"
                                THEN DropIdle(pools[p]) ELSE pools[p]]
          /\ snap' = {}
          /\ pc' = [pc EXCEPT !["maint"] = "MLoop"]
-         /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, stop, 
-                         maintDone, closeDone, ghostMiss, badAfterClose, 
-                         earlyReap, addr, pid, result, afterClose, attempts, n, 
-                         departed, passes, toClose, changes >>
+         /\ UNCHANGED << live, byAddr, missed, regClosed, stop, maintDone, 
+                         closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                         pid, result, afterClose, attempts, n, departed, 
+                         passes, toClose, changes >>
 
 MDone == /\ pc["maint"] = "MDone"
          /\ maintDone' = TRUE
          /\ pc' = [pc EXCEPT !["maint"] = "Done"]
-         /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                         stop, closeDone, ghostMiss, badAfterClose, earlyReap, 
-                         addr, pid, result, afterClose, attempts, n, snap, 
-                         departed, passes, toClose, changes >>
+         /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, 
+                         closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                         pid, result, afterClose, attempts, n, snap, departed, 
+                         passes, toClose, changes >>
 
 maint == MLoop \/ MTick \/ MReap \/ MClose \/ MWait \/ MIdle \/ MDone
 
 C1 == /\ pc["closer"] = "C1"
       /\ stop' = TRUE
       /\ pc' = [pc EXCEPT !["closer"] = "C2"]
-      /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                      maintDone, closeDone, ghostMiss, badAfterClose, 
-                      earlyReap, addr, pid, result, afterClose, attempts, n, 
-                      snap, departed, passes, toClose, changes >>
+      /\ UNCHANGED << live, byAddr, missed, regClosed, pools, maintDone, 
+                      closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                      pid, result, afterClose, attempts, n, snap, departed, 
+                      passes, toClose, changes >>
 
 C2 == /\ pc["closer"] = "C2"
       /\ IF ~Seeded("no_wait_maintenance")
             THEN /\ maintDone
             ELSE /\ TRUE
       /\ pc' = [pc EXCEPT !["closer"] = "C3"]
-      /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                      stop, maintDone, closeDone, ghostMiss, badAfterClose, 
-                      earlyReap, addr, pid, result, afterClose, attempts, n, 
-                      snap, departed, passes, toClose, changes >>
+      /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, maintDone, 
+                      closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                      pid, result, afterClose, attempts, n, snap, departed, 
+                      passes, toClose, changes >>
 
 C3 == /\ pc["closer"] = "C3"
       /\ regClosed' = TRUE
-      /\ closedEarly' = TRUE
       /\ toClose' = {byAddr[a] : a \in InMap}
       /\ pools' = [p \in DOMAIN pools |->
                       IF p \in {byAddr[a] : a \in InMap} THEN Shut(pools[p]) ELSE pools[p]]
@@ -594,18 +586,18 @@ C3 == /\ pc["closer"] = "C3"
 C4 == /\ pc["closer"] = "C4"
       /\ \A p \in toClose : pools[p].out = 0
       /\ pc' = [pc EXCEPT !["closer"] = "C5"]
-      /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                      stop, maintDone, closeDone, ghostMiss, badAfterClose, 
-                      earlyReap, addr, pid, result, afterClose, attempts, n, 
-                      snap, departed, passes, toClose, changes >>
+      /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, maintDone, 
+                      closeDone, ghostMiss, badAfterClose, earlyReap, addr, 
+                      pid, result, afterClose, attempts, n, snap, departed, 
+                      passes, toClose, changes >>
 
 C5 == /\ pc["closer"] = "C5"
       /\ closeDone' = TRUE
       /\ pc' = [pc EXCEPT !["closer"] = "Done"]
-      /\ UNCHANGED << live, byAddr, missed, regClosed, closedEarly, pools, 
-                      stop, maintDone, ghostMiss, badAfterClose, earlyReap, 
-                      addr, pid, result, afterClose, attempts, n, snap, 
-                      departed, passes, toClose, changes >>
+      /\ UNCHANGED << live, byAddr, missed, regClosed, pools, stop, maintDone, 
+                      ghostMiss, badAfterClose, earlyReap, addr, pid, result, 
+                      afterClose, attempts, n, snap, departed, passes, toClose, 
+                      changes >>
 
 closer == C1 \/ C2 \/ C3 \/ C4 \/ C5
 
@@ -617,10 +609,10 @@ D == /\ pc["discovery"] = "D"
                 /\ pc' = [pc EXCEPT !["discovery"] = "D"]
            ELSE /\ pc' = [pc EXCEPT !["discovery"] = "Done"]
                 /\ UNCHANGED << live, changes >>
-     /\ UNCHANGED << byAddr, missed, regClosed, closedEarly, pools, stop, 
-                     maintDone, closeDone, ghostMiss, badAfterClose, earlyReap, 
-                     addr, pid, result, afterClose, attempts, n, snap, 
-                     departed, passes, toClose >>
+     /\ UNCHANGED << byAddr, missed, regClosed, pools, stop, maintDone, 
+                     closeDone, ghostMiss, badAfterClose, earlyReap, addr, pid, 
+                     result, afterClose, attempts, n, snap, departed, passes, 
+                     toClose >>
 
 discovery == D
 

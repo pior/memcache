@@ -63,6 +63,16 @@ the value's `ERROR`, before the #196 review fix) breaks `ErrorKept`.
 so that they still show the guards they were written for
 (`NoMisattribution`, and `ReleasedIsClean` for `parse_error_reusable`).
 
+The batch half of the `checkDrained` exemption is not exercised: the only
+`CLIENT_ERROR` the modelled server sends answers an `ms`, which aborts the
+batch before the marker, so a closing reply followed by bytes after the `MN`
+never occurs. Seeding the bug in the batch path alone passes the model;
+`drain_hides_error` is caught through the single path. The Go test
+`TestConnection_RejectsBytesLeftAfterReply` ("not after a batch reply that
+closes the connection") covers the batch path. Extending the model would
+need a `CLIENT_ERROR` for another command followed by stray bytes, which no
+request the client accepts produces (S9's NUL key is rejected).
+
 ## What it found
 
 An `mn` request inside a batch made `Connection.ExecuteBatch` stop at that

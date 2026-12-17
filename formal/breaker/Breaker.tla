@@ -6,7 +6,8 @@
 (* open on a dead server and close after recovery?                         *)
 (*                                                                         *)
 (* Models:                                                                 *)
-(*   ServerPool.Execute (the breaker around execRequestDirect), newBreaker *)
+(*   ServerPool.Execute, exchange (the breaker around roundTrip) and       *)
+(*   roundTrip, Connection.roundTrip, newBreaker                           *)
 (*   (ReadyToTrip, MaxRequests), isBreakerExcluded, Connection.setDeadline *)
 (*   with netconn.AttributeIOTimeout (which deadline binds, and whether    *)
 (*   the caller's context error is wrapped), the dial constructor in       *)
@@ -64,10 +65,10 @@
 (*     age at any time or never; C3 and C5 say in their antecedent which   *)
 (*     mode the server ends in, and C3 that ageing stops.                  *)
 (*                                                                         *)
-(* Mutant {} is the fixed code, two fixes ahead of origin/main (see        *)
-(* README.md): a dial cut by DialTimeout counts as a failure (#202), and   *)
-(* the outcome is recorded once the reply is read, before the ResponseFunc *)
-(* runs outside the breaker (pending). origin/main is Mutant =             *)
+(* Mutant {} is the code with two fixes (see README.md): a dial cut short  *)
+(* by DialTimeout counts as a failure (#202), and the outcome is recorded  *)
+(* once the reply is read, before the ResponseFunc runs outside the        *)
+(* breaker (#205). The code before them is Mutant =                        *)
 (* {"dial_timeout_excluded", "panic_counted", "goexit_lost"}. Each         *)
 (* Breaker.mutant-*.cfg must be caught:                                    *)
 (*   "dial_timeout_excluded" a DialTimeout expiry matches                  *)
@@ -282,7 +283,8 @@ OBefore:
         silent := "pending";
     end if;
 ORun:
-    \* execRequestDirect: Acquire (dial) and the exchange, then fn.
+    \* ServerPool.roundTrip: Acquire (dial) and the exchange; then fn,
+    \* which ServerPool.Execute runs outside the breaker.
     with o \in Outcomes(mode, Budget(self), Callback(self)) do
         outcome := IF o = "callerdl" /\ Design = "silence" /\ silent = "long"
                    THEN "silentdl" ELSE o;

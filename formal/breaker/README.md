@@ -5,17 +5,17 @@ breaker always open on a dead server and close after it recovers? Its header
 names the Go functions it models, its abstractions and its fairness
 assumptions.
 
-## Ahead of the Go code
+## Fixes the model assumes
 
-The model's real configs (`Mutant = {}`) check the fixed behaviour. Two of the
-fixes are not on `main` yet:
+The model's real configs (`Mutant = {}`) check the code with two fixes. Both
+are open pull requests at the time of writing:
 
-| Fix | Where | Old behaviour, kept as a mutant |
-|-----|-------|---------------------------------|
-| A dial cut short by `DialTimeout` (or the Dialer's own timeout) while the caller still waits becomes `os.ErrDeadlineExceeded` and counts as a failure. A caller whose own deadline fires first still gets its context error, excluded, and the dial's result never reaches the breaker. | #202, approved, not merged | `dial_timeout_excluded` |
-| The outcome is recorded as soon as the reply is read and validated; the `ResponseFunc` then runs outside the breaker. A callback that panics or calls `runtime.Goexit` leaves a success and cannot hold a half-open slot. | pending, not reviewed; the model follows the design as asked and must be updated if it changes | `panic_counted`, `goexit_lost` |
+| Fix | PR | Behaviour before it, kept as a mutant |
+|-----|----|---------------------------------------|
+| A dial cut short by `DialTimeout` (or the Dialer's own timeout) while the caller still waits becomes `os.ErrDeadlineExceeded` and counts as a failure. A caller whose own deadline fires first still gets its context error, excluded, and the dial's result never reaches the breaker. | #202 | `dial_timeout_excluded` |
+| The outcome is recorded once the reply is read and validated; the `ResponseFunc` then runs outside the breaker. A callback that panics or calls `runtime.Goexit` leaves a success and cannot hold a half-open slot. | #205 | `panic_counted`, `goexit_lost` |
 
-`main` itself is `Mutant = {"dial_timeout_excluded", "panic_counted", "goexit_lost"}`.
+The code before both is `Mutant = {"dial_timeout_excluded", "panic_counted", "goexit_lost"}`.
 
 ## Dependencies, as the model abstracts them
 
@@ -60,9 +60,10 @@ Read at the versions in `go.mod`:
 "Shed" means every operation fails fast with `ErrBreakerOpen`: the breaker is
 open, the #142 marker is set, or half-open has lost its only slot.
 
-## What it found on main
+## What it found before the fixes
 
-Each was reproduced on `main` with a throwaway Go test (not committed):
+Each was reproduced on `main` before #202 and #205 with a throwaway Go test
+(not committed):
 
 - `C2`, `C3`: a blackholed server never opens the breaker. Every dial ends on
   `DialTimeout`, matches `context.DeadlineExceeded`, and is excluded, even for
@@ -75,7 +76,7 @@ Each was reproduced on `main` with a throwaway Go test (not committed):
   healthy server, for good. Panics also break `C5`: they reopen the breaker on
   a healthy server again and again.
 
-`C1` and `C4` hold on `main`.
+`C1` and `C4` held.
 
 ## Mutants
 
@@ -126,15 +127,23 @@ within `OperationTimeout`, after a tight budget), refusing, blackholed or hung.
 With a loose caller (`*-mixed.cfg`) every design sheds a dead server, and
 `silence` still blames a slow one.
 
-`bursts` does open the breaker, but then parks it in half-open: a live
-operation takes the probe slot, its caller deadline is excluded and returns
-the slot, the next one takes it, and the maintenance probe finds the slot
-taken (`ErrTooManyRequests`, not a timeout) and does nothing. The breaker
-never closes, but one operation at a time pays its full budget.
+`bursts` does open the breaker, but under steady tight-budget traffic it can
+then stay parked in half-open: a live operation takes the probe slot, its
+caller deadline is excluded and returns the slot, the next one takes it, and
+the maintenance probe finds the slot taken (`ErrTooManyRequests`, not a
+timeout) and does nothing. The model shows this can last forever, not that it
+always happens: a probe that finds the slot free reopens the breaker. While
+parked, the breaker never closes, but one operation at a time pays its full
+budget.
 
-`silence` cannot tell a dead server from one that is slower than every
-caller's budget: those callers abandon their connections before the reply,
-so nothing is ever heard back.
+"Blamed" for `silence` means a server that answers within
+`OperationTimeout` but slower than every caller's budget, with the silence
+threshold (modelled as longer than `OperationTimeout`) passing while no
+answer can arrive: those callers abandon their connections before the reply,
+so nothing is heard back and their timeouts count. By the breaker's
+definition that server is healthy, so `D1` and `C5` fail. But every operation
+on it fails anyway, and some operators would want it shed: whether to count
+it is a policy question, not only a defect.
 
 Machinery: `marker` adds a flag, a counter and one probe loop, outside the
 breaker (#142: +150/−15 lines outside tests). `bursts` routes probes through
@@ -143,8 +152,18 @@ the breaker's admission and counts, with a burst size tied to
 by every operation and a new setting, and its model needs a timing rule
 (`Tick`) with no direct Go counterpart.
 
-The model favours `marker`. Its costs, not modelled: recovery waits for the
-next maintenance pass, and there are two shedding mechanisms to observe.
+The model favours `marker`. Its costs, not modelled since the model has no
+clock:
+
+- Detection waits for the maintenance pass. With the default
+  `MaintenanceInterval` (30s), a hung server goes unnoticed for up to 30s
+  plus three probe timeouts, and every operation sent to it pays its full
+  budget until then.
+- Recovery also waits for the next pass.
+- There are two shedding mechanisms to observe.
+
+A possible refinement: start the probes as soon as several caller-deadline
+timeouts pile up on a server, instead of waiting for the pass.
 
 ## Left out
 

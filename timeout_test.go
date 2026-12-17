@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -515,7 +516,10 @@ func TestTimeout_SlowConnection(t *testing.T) {
 	require.Error(t, err)
 	// Should timeout close to DialTimeout, not wait for full Dialer delay
 	assert.Less(t, duration, 150*time.Millisecond, "Should timeout quickly with DialTimeout")
-	assert.Contains(t, err.Error(), "deadline")
+	// DialTimeout is the operator's bound on the server, not the caller's
+	// deadline: it fails like an I/O timeout.
+	assert.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	assert.NotErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // newHungServer starts a TCP server that accepts connections and completes the

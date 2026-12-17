@@ -227,9 +227,10 @@ Breaker: memcache.BreakerConfig{
 },
 ```
 
-Only transport-level errors count as failures (dial errors, socket I/O errors,
-operation timeouts); cache misses and caller-caused errors (canceled contexts,
-invalid keys) do not.
+Only transport-level errors count as failures (dial errors, dials cut short by
+`DialTimeout`, socket I/O errors, operation timeouts); cache misses and
+caller-caused errors (canceled contexts, expired caller deadlines, invalid
+keys) do not.
 
 > **Give callers a budget looser than `OperationTimeout`.** A timeout counts
 > against the server only when `OperationTimeout` is the binding deadline. If

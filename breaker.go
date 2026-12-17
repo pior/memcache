@@ -210,7 +210,8 @@ func mapBreakerRejection(err error) error {
 // validation. A socket timeout counts as a server failure only when the
 // operator-configured OperationTimeout was the binding deadline; when a caller-imposed
 // deadline caused it, Connection also wraps the caller's context error and the
-// timeout is excluded here.
+// timeout is excluded here. A dial cut short by DialTimeout counts too: the
+// constructor turns it into os.ErrDeadlineExceeded (see dialError).
 func isBreakerExcluded(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true

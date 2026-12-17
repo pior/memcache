@@ -794,3 +794,32 @@ func BenchmarkServerPool_Execute(b *testing.B) {
 	b.Run("breaker disabled", func(b *testing.B) { run(b, BreakerConfig{}) })
 	b.Run("breaker enabled", func(b *testing.B) { run(b, BreakerConfig{Enabled: true}) })
 }
+
+// A request the client rejects itself (checkExecutable) is refused before a
+// connection is acquired and outside the breaker: it never dials, and never
+// takes a half-open probe slot.
+func TestServerPool_Execute_RejectsUnframeableBeforeAcquiring(t *testing.T) {
+	var dials atomic.Int32
+	sp, err := NewServerPool("test:11211", Config{
+		MaxConnsPerServer: 1,
+		OperationTimeout:  time.Second,
+		Dialer: dialFunc(func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return testutils.NewConnectionMock("EN\r\n"), nil
+		}),
+		Breaker: tripFastBreaker(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(sp.pool.Close)
+
+	quiet := meta.NewRequest(meta.CmdGet, "key", nil).AddReturnValue().AddQuiet()
+	err = sp.Execute(context.Background(), quiet, discardResponse)
+
+	var invalid *meta.InvalidRequestError
+	require.ErrorAs(t, err, &invalid)
+	opErr, ok := errors.AsType[*OpError](err)
+	require.True(t, ok, "the error is still wrapped in an *OpError")
+	assert.Equal(t, "get test:11211 key", opErr.Op+" "+opErr.Address+" "+opErr.Key)
+	assert.Equal(t, int32(0), dials.Load(), "no connection for a request that is never sent")
+	assert.Equal(t, gobreaker.Counts{}, sp.breaker.Counts(), "the breaker never sees it")
+}

@@ -126,7 +126,8 @@ if count.Status == memcache.StatusNotFound {
 _, _ = client.Delete(ctx, "mykey")
 
 // Batches pipeline the requests to each server concurrently and return one
-// result per key, in order. A failure on any server fails the whole batch.
+// result per key, in order. When a server fails, its keys are left unanswered
+// (Status.Answered() is false) and the others keep their results.
 _, _ = client.MultiSet(ctx, []memcache.SetItem{
     {Key: "a", Value: []byte("1")},
     {Key: "b", Value: []byte("2"), Options: memcache.StoreOptions{TTL: memcache.ExpiresIn(time.Minute)}},
@@ -174,7 +175,33 @@ keys were passed:
 
 ```go
 items, err := client.MultiGet(ctx, []string{"a", "b", "c"})
+if err != nil {
+    log.Printf("multiget: %v", err) // some or all keys got no answer
+}
+for _, item := range items { // always one entry per key
+    switch {
+    case item.Status.OK():
+        use(item.Key, item.Value)
+    case item.Status == memcache.StatusNotFound:
+        loadAndCache(item.Key) // a real miss
+    default: // no answer: server down, breaker open, error reply
+        loadWithoutCaching(item.Key)
+    }
+}
 ```
+
+One failing server does not take the others' results down. The results always
+hold one entry per key, in order; a key whose server failed, or that got an
+error reply, is left unanswered: its `Status` is the zero value, for which
+`Answered()` is false (never `StatusNotFound`). The error then explains every
+unanswered key: it joins one `*OpError` per failed server, and one per distinct
+error reply with the number of keys it concerns, so `errors.Is(err,
+memcache.ErrBreakerOpen)` and the like still work. An unanswered write may or
+may not have been applied: collect those keys for your own retry or
+invalidation rather than writing again to a server that just failed.
+`if err != nil { return err }` stays correct; it just ignores the partial
+results. A request that cannot be sent at all (an invalid key, a closed client,
+no server) leaves every key unanswered.
 
 **Batches of arbitrary operations** — `ExecuteBatch` pipelines any mix of meta
 commands, which is what the legacy protocol's `GetMulti` cannot express. Build
@@ -192,7 +219,9 @@ resps, err := client.ExecuteBatch(ctx, reqs) // resps[i] answers reqs[i]
 
 `ExecuteBatch` responses are owned by the caller, so their values can be kept
 without copying. Quiet requests are rejected: they suppress responses, which
-would break the by-position matching.
+would break the by-position matching. When some servers fail, `ExecuteBatch`
+still returns one response per request, and each request sent to a failed
+server gets a placeholder whose `Error` is that server's `*OpError`.
 
 `OperationTimeout` bounds each response read, not the whole batch, so pass a
 context with a deadline to cap the total.

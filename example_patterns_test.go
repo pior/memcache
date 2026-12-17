@@ -182,6 +182,10 @@ func ExampleClient_Increment() {
 // each group is pipelined as one round trip, the groups run concurrently, and
 // results come back in the order the keys were passed.
 //
+// A server that fails does not take the others' results down: items always
+// holds one entry per key, and a key that got no answer has a Status that is
+// not Answered. The error then explains those keys.
+//
 // The per-operation timeout bounds each response read, not the whole batch, so
 // pass a context with a deadline to cap the total.
 func ExampleClient_MultiGet() {
@@ -197,19 +201,21 @@ func ExampleClient_MultiGet() {
 	keys := []string{"user:1", "user:2", "user:3"}
 	items, err := client.MultiGet(ctx, keys)
 	if err != nil {
-		log.Printf("multiget: %v", err) // whole batch failed; treat as all-miss
-		return
+		log.Printf("multiget: %v", err) // some or all keys got no answer
 	}
 
-	var missing []string
-	for i, item := range items {
-		if !item.Status.OK() {
-			missing = append(missing, keys[i])
-			continue
+	var misses, unanswered []string
+	for _, item := range items { // one entry per key, in order
+		switch {
+		case item.Status.OK():
+			fmt.Printf("%s = %s\n", item.Key, item.Value)
+		case item.Status == memcache.StatusNotFound:
+			misses = append(misses, item.Key) // a real miss: load and cache
+		default:
+			unanswered = append(unanswered, item.Key) // its server failed: load, don't cache
 		}
-		fmt.Printf("%s = %s\n", item.Key, item.Value)
 	}
-	fmt.Printf("%d missing\n", len(missing))
+	fmt.Printf("%d misses, %d unanswered\n", len(misses), len(unanswered))
 }
 
 // ExecuteBatch is the general form of batching: any mix of meta commands in

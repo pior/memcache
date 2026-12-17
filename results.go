@@ -22,8 +22,9 @@ type CAS uint64
 // stored" could mean the key was missing, already existed, or the CAS
 // mismatched).
 //
-// The zero value is not a status: it means none was reported, which happens
-// only on the zero value of a result type.
+// The zero value is not a status: it means none was reported, on the zero
+// value of a result type and on the entries of a multi-key operation that got
+// no answer. Test it with [Status.Answered].
 type Status int
 
 const (
@@ -40,6 +41,12 @@ const (
 // A failed precondition is not OK, whether the key was missing, already
 // present, or carried another CAS; read the Status itself to tell those apart.
 func (s Status) OK() bool { return s == StatusApplied }
+
+// Answered reports whether the server answered: false for the zero Status,
+// which a multi-key operation leaves on an entry that got no answer (its
+// server failed, or replied with an error). An unanswered write may or may
+// not have been applied.
+func (s Status) Answered() bool { return s != 0 }
 
 func (s Status) String() string {
 	switch s {

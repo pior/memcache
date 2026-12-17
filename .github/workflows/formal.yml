@@ -2,7 +2,8 @@ name: Formal
 
 # The models take minutes, so a pull request runs them only when it touches
 # a model or the Go code one models (each spec's header names the functions).
-# go.mod is listed for puddle, whose behaviour the lifecycle model encodes.
+# go.mod is listed for puddle and gobreaker, whose behaviour the lifecycle and
+# breaker models encode.
 on:
   push:
     branches: [ main ]
@@ -11,12 +12,14 @@ on:
     - 'formal/**'
     - '.github/workflows/formal.yml'
     - 'go.mod'
+    - 'breaker.go'
     - 'client.go'
     - 'commands.go'
     - 'connection.go'
     - 'pool_puddle.go'
     - 'server_pool.go'
     - 'server_pools.go'
+    - 'internal/netconn/timeout.go'
     - 'meta/errors.go'
     - 'meta/reader.go'
     - 'meta/request.go'

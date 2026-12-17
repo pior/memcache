@@ -69,8 +69,9 @@
 // [BreakerConfig.Enabled] is set; see [BreakerConfig] for the policy and its
 // defaults.
 //
-// Only transport-level errors count as failures — dial errors, socket I/O
-// errors, and operations cut off by [Config.OperationTimeout]. A cache miss is
+// Only transport-level errors count as failures — dial errors (a dial cut
+// short by [Config.DialTimeout] included), socket I/O errors, and operations
+// cut off by [Config.OperationTimeout]. A cache miss is
 // a normal outcome. Errors the caller caused (a canceled context, an expired
 // caller deadline, a request rejected by client-side validation) say nothing
 // about server health and are not counted in either direction, so an impatient

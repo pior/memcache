@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -27,7 +28,7 @@ func NewServerPool(addr string, config Config) (*ServerPool, error) {
 
 		netConn, err := config.Dialer.DialContext(dialCtx, "tcp", addr)
 		if err != nil {
-			return nil, err
+			return nil, dialError(addr, err)
 		}
 
 		return NewConnection(netConn, config.OperationTimeout), nil
@@ -48,6 +49,22 @@ func NewServerPool(addr string, config Config) (*ServerPool, error) {
 		idleConnCheck:   config.IdleConnCheckAfter,
 		pingTimeout:     config.OperationTimeout,
 	}, nil
+}
+
+// dialError keeps a dial timeout from reading as the caller's deadline. puddle
+// runs the constructor under its own context, which carries the caller's
+// values but not its deadline: when the caller gives up first, Acquire
+// returns the caller's context error by itself. A deadline here is therefore
+// DialTimeout, or the Dialer's own timeout, both bounds the operator set on
+// the server. The context.DeadlineExceeded that net's dial errors match would
+// make the breaker exclude them, and a host that drops packets would never
+// open it. It fails instead like an I/O timeout under OperationTimeout:
+// os.ErrDeadlineExceeded, a net.Error whose Timeout is true.
+func dialError(addr string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("dial tcp %s: %w", addr, os.ErrDeadlineExceeded)
+	}
+	return err
 }
 
 // ServerPool wraps a pool, a circuit breaker with its server address.

@@ -153,7 +153,11 @@ type Config struct {
 	// handshake and the TLS handshake if applicable. Set it higher than
 	// OperationTimeout when TLS connections take longer to establish.
 	// The default is the resolved OperationTimeout, so the dial is always
-	// bounded.
+	// bounded. The caller's context deadline does not shorten a dial: a
+	// caller who gives up leaves it running for the next operation. A dial
+	// cut short by DialTimeout fails like an I/O timeout, with an error
+	// matching os.ErrDeadlineExceeded rather than context.DeadlineExceeded,
+	// and counts against the breaker.
 	DialTimeout time.Duration
 
 	// Dialer is used to create new connections. If nil, a default

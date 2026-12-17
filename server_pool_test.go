@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -78,6 +79,73 @@ func TestServerPool_BreakerOpensOnDialFailures(t *testing.T) {
 
 	err := sp.Execute(context.Background(), req, discardResponse)
 	assert.ErrorIs(t, err, ErrBreakerOpen)
+}
+
+// hangingDialer never connects, like a host that drops packets: the dial ends
+// only when its context does, with the error net's dialer gives then.
+func hangingDialer() Dialer {
+	return dialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: ctx.Err()}
+	})
+}
+
+// A dial cut short by DialTimeout is the server's failure, as an I/O timeout
+// under OperationTimeout is, so a host that drops packets opens the breaker.
+// The caller's own deadline stays excluded.
+func TestServerPool_BreakerCountsDialTimeouts(t *testing.T) {
+	newPool := func(t *testing.T, dialer Dialer, dialTimeout time.Duration) *ServerPool {
+		t.Helper()
+		sp, err := NewServerPool("test:11211", Config{
+			MaxConnsPerServer: 2,
+			OperationTimeout:  time.Second,
+			DialTimeout:       dialTimeout,
+			Dialer:            dialer,
+			Breaker:           tripFastBreaker(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(sp.pool.Close)
+		return sp
+	}
+	req := meta.NewRequest(meta.CmdGet, "key", nil)
+
+	t.Run("DialTimeout counts", func(t *testing.T) {
+		sp := newPool(t, hangingDialer(), 10*time.Millisecond)
+
+		for range 2 {
+			err := sp.Execute(context.Background(), req, discardResponse)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			assert.NotErrorIs(t, err, context.DeadlineExceeded, "it would read as the caller's deadline")
+		}
+
+		assert.Equal(t, gobreaker.StateOpen, sp.breaker.State())
+	})
+
+	t.Run("the caller's deadline does not", func(t *testing.T) {
+		sp := newPool(t, hangingDialer(), time.Minute)
+
+		for range 4 {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+			err := sp.Execute(ctx, req, discardResponse)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+
+		counts := sp.breaker.Counts()
+		assert.Equal(t, "failures=0 exclusions=4",
+			fmt.Sprintf("failures=%d exclusions=%d", counts.TotalFailures, counts.TotalExclusions))
+	})
+
+	t.Run("other dial errors keep their cause", func(t *testing.T) {
+		refused := dialFunc(func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		})
+		sp := newPool(t, refused, time.Second)
+
+		err := sp.Execute(context.Background(), req, discardResponse)
+		require.ErrorIs(t, err, syscall.ECONNREFUSED)
+		assert.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+	})
 }
 
 // A caller canceling its context says nothing about the server: it must not

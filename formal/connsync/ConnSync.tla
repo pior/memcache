@@ -427,9 +427,16 @@ Loop:
                     goto Finish;
                 elsif Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r) then
                     \* The rest of the stream may answer the ms value's
-                    \* commands: it is left unread.
+                    \* commands: it is left unread. Like the marker, the abort
+                    \* reaches checkDrained, which a closing reply skips.
                     resps := Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1);
-                    goto BCheck;
+                    if arrived /\ s2c # <<>>
+                       /\ (Seeded("drain_hides_error") \/ ~ClosingReply(resps)) then
+                        err := "parse"; \* checkDrained
+                        goto Finish;
+                    else
+                        goto BCheck;
+                    end if;
                 else
                     resps := Append(resps, r);
                     goto BRead;
@@ -764,10 +771,15 @@ BRead == /\ pc["client"] = "BRead"
                                                        /\ resps' = resps
                                                   ELSE /\ IF Len(resps) < Len(reqs) /\ AbortsBatch(reqs[Len(resps) + 1], r)
                                                              THEN /\ resps' = Append(resps, r) \o Aborted(Len(reqs) - Len(resps) - 1)
-                                                                  /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
+                                                                  /\ IF arrived /\ s2c' # <<>>
+                                                                        /\ (Seeded("drain_hides_error") \/ ~ClosingReply(resps'))
+                                                                        THEN /\ err' = "parse"
+                                                                             /\ pc' = [pc EXCEPT !["client"] = "Finish"]
+                                                                        ELSE /\ pc' = [pc EXCEPT !["client"] = "BCheck"]
+                                                                             /\ err' = err
                                                              ELSE /\ resps' = Append(resps, r)
                                                                   /\ pc' = [pc EXCEPT !["client"] = "BRead"]
-                                                       /\ err' = err
+                                                                  /\ err' = err
             \/ /\ s2c = <<>> /\ peerClosed
                /\ err' = "eof"
                /\ pc' = [pc EXCEPT !["client"] = "Finish"]

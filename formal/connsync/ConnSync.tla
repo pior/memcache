@@ -129,7 +129,8 @@ Suppressed(cmd) ==
       [] cmd = "md" -> {"HD"}
       [] cmd = "mn" -> {}
 
-\* meta.statusAllowed (mg with v).
+\* meta.statusAllowed, for mg with v and without C as Commands.Get sends it
+\* (with C, a matching CAS turns the reply into HD).
 Allowed(cmd) ==
     CASE cmd = "mg" -> {"VA", "EN"}
       [] cmd = "ms" -> {"HD", "NS", "EX", "NF"}

@@ -1802,3 +1802,31 @@ func TestIntegration_ReturnedBase64Key(t *testing.T) {
 		assert.Equal(t, key, returned)
 	}
 }
+
+// With C and v, mg sends the value only when the item's CAS differs from the
+// caller's: memcached 1.6.40 and later answer HD when it matches.
+func TestIntegration_GetUnlessCASMatches(t *testing.T) {
+	client := createTestClient(t)
+	ctx := context.Background()
+	key := uniqueKey("it:mgC")
+
+	var cas uint64
+	set := meta.NewRequest(meta.CmdSet, key, []byte("v1")).AddReturnCAS()
+	require.NoError(t, client.Execute(ctx, set, func(resp *meta.Response) {
+		token, _ := resp.Flags.Get(meta.FlagReturnCAS)
+		cas, _ = strconv.ParseUint(string(token), 10, 64)
+	}))
+	require.NotZero(t, cas)
+
+	getUnless := func(cas uint64) string {
+		var got string
+		req := meta.NewRequest(meta.CmdGet, key, nil).AddReturnValue().AddCAS(cas)
+		require.NoError(t, client.Execute(ctx, req, func(resp *meta.Response) {
+			got = string(resp.Status) + " " + string(resp.Data)
+		}))
+		return got
+	}
+
+	assert.Equal(t, "HD ", getUnless(cas), "the CAS matches: no value")
+	assert.Equal(t, "VA v1", getUnless(cas+1), "the CAS differs: the value")
+}

@@ -490,7 +490,9 @@ func (c *Client) ExecuteBatch(ctx context.Context, reqs []*meta.Request) ([]*met
 // ErrClientClosed. Close stops the maintenance loop, waits for any in-flight
 // pass to finish, then blocks until in-flight operations return their
 // connections to the pools. So Close must not be called from a ResponseFunc:
-// it would wait forever for the connection that callback holds.
+// it would wait forever for the connection that callback holds. For the same
+// reason, an operation a ResponseFunc issues on the same client needs a
+// deadline: with a saturated pool it waits for the callback's connection.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		// Stop the maintenance goroutine and wait for it to exit, so no

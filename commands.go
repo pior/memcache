@@ -33,6 +33,12 @@ type Querier interface {
 // and are valid only during the call: implementations reuse them for the next
 // response on the same connection. Clone anything retained (e.g. bytes.Clone
 // the value).
+//
+// Because the connection stays checked out while the function runs, a
+// ResponseFunc that calls the same client must give that call a deadline: when
+// the server's pool is saturated (always, with MaxConnsPerServer 1), the inner
+// call waits for the connection the outer one holds, and without a deadline it
+// waits forever. Client.Close must not be called from it at all.
 type ResponseFunc func(*meta.Response)
 
 // Executor executes memcache requests for the keys they carry.

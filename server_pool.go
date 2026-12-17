@@ -221,6 +221,13 @@ func (sp *ServerPool) Metrics() PoolMetrics {
 // failure (a *meta.ParseError, see Connection.Execute): the connection is
 // destroyed and fn is not called.
 func (sp *ServerPool) Execute(ctx context.Context, req *meta.Request, fn ResponseFunc) error {
+	// A request the client rejects itself says nothing about the server: it
+	// is refused before a connection is acquired and outside the breaker, so
+	// it neither dials nor takes a half-open probe slot.
+	if err := checkExecutable(req); err != nil {
+		return sp.wrapErr(opName(req), req.Key, err)
+	}
+
 	// resource is the connection exchange checked out. It goes back to the
 	// pool only after fn has run, so the response buffers cannot be reused by
 	// another operation while fn reads them. reusable stays false on any
@@ -280,10 +287,6 @@ func (sp *ServerPool) roundTrip(ctx context.Context, req *meta.Request, resource
 		return nil, fmt.Errorf("acquire: %w", err)
 	}
 	*resource = res
-
-	if err := checkExecutable(req); err != nil {
-		return nil, err
-	}
 	return res.Value().roundTrip(ctx, req)
 }
 

@@ -305,6 +305,12 @@ func statusAllowed(req *Request, status StatusType) bool {
 	switch req.Command {
 	case CmdGet:
 		if req.HasFlag(FlagReturnValue) {
+			// C drops the v flag when the CAS matches, so the reply is HD:
+			// the caller's copy is current. memcached before 1.6.40 ignores
+			// C on mg and sends the value.
+			if status == StatusHD && req.HasFlag(FlagCAS) {
+				return true
+			}
 			return status == StatusVA || status == StatusEN
 		}
 		return status == StatusHD || status == StatusEN

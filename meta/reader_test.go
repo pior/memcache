@@ -32,7 +32,9 @@ func TestValidateResponse(t *testing.T) {
 	}{
 		{"mg with v", NewRequest(CmdGet, "k", nil).AddReturnValue(), "VA EN"},
 		{"mg with v among other flags", NewRequest(CmdGet, "k", nil).AddReturnCAS().AddReturnValue(), "VA EN"},
+		{"mg with v and C", NewRequest(CmdGet, "k", nil).AddReturnValue().AddCAS(1), "HD VA EN"},
 		{"mg without v", NewRequest(CmdGet, "k", nil).AddReturnCAS(), "HD EN"},
+		{"mg with C, without v", NewRequest(CmdGet, "k", nil).AddCAS(1), "HD EN"},
 		{"mg quiet with v", NewRequest(CmdGet, "k", nil).AddReturnValue().AddQuiet(), "VA EN"},
 		{"ms", NewRequest(CmdSet, "k", []byte("v")), "HD NF NS EX"},
 		{"md", NewRequest(CmdDelete, "k", nil), "HD NF NS EX"},

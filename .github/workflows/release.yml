@@ -6,17 +6,31 @@ on:
       - 'v*'
       - 'otelmemcache/v*'
 
-permissions:
-  contents: write
+# Each job asks for what it needs. Only the release job can write, and it runs
+# no code from the repository: the tests, and every dependency they load, run
+# with a read-only token that is not left in .git/config.
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  release:
-    name: Publish ${{ github.ref_name }}
+  verify:
+    name: Verify ${{ github.ref_name }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    outputs:
+      title: ${{ steps.tag.outputs.title }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      latest: ${{ steps.tag.outputs.latest }}
+      notes: ${{ steps.notes.outputs.notes }}
 
     services:
       memcached:
-        image: memcached:latest
+        image: memcached:1.6.47
         ports:
           - 11211:11211
         options: >-
@@ -26,34 +40,72 @@ jobs:
           --health-retries 5
 
     steps:
+    # A tag name can hold shell syntax (v1';touch${IFS}x;'): it reaches a script
+    # only through env, and nothing derived from it becomes an output before it
+    # has been validated.
+    - name: Resolve the tag
+      id: tag
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        case "$TAG" in
+          otelmemcache/*) module=otelmemcache; version=${TAG#otelmemcache/} ;;
+          *)              module=.;            version=$TAG ;;
+        esac
+
+        # Semantic versioning with a leading v and no build metadata: the go
+        # command ignores a tag it cannot read as a canonical module version.
+        ident='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+        semver="^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-$ident(\.$ident)*)?$"
+        if ! [[ $version =~ $semver ]]; then
+          echo "::error::not a release tag: expected vMAJOR.MINOR.PATCH[-PRERELEASE] or otelmemcache/vMAJOR.MINOR.PATCH[-PRERELEASE]"
+          exit 1
+        fi
+
+        prerelease=false
+        if [[ $version == *-* ]]; then
+          prerelease=true
+        fi
+
+        # Latest goes to a stable core release only.
+        latest=false
+        if [ "$module" = . ] && [ "$prerelease" = false ]; then
+          latest=true
+        fi
+
+        title=$version
+        if [ "$module" = otelmemcache ]; then
+          title="otelmemcache $version"
+        fi
+
+        {
+          echo "module=$module"
+          echo "version=$version"
+          echo "title=$title"
+          echo "prerelease=$prerelease"
+          echo "latest=$latest"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Checkout code
       uses: actions/checkout@v7
       with:
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Set up Go
       uses: actions/setup-go@v7
       with:
         go-version: '1.26'
 
-    - name: Resolve the tag
-      id: tag
+    # A release PR is merged before it is tagged, so the tagged commit is on
+    # main. A tag on any other commit is a mistake that cannot be taken back
+    # once the proxy has served it.
+    - name: Check the tag is on main
       run: |
-        tag='${{ github.ref_name }}'
-        case "$tag" in
-          otelmemcache/v*)
-            echo "module=otelmemcache"                >> "$GITHUB_OUTPUT"
-            echo "version=${tag#otelmemcache/}"       >> "$GITHUB_OUTPUT"
-            echo "title=otelmemcache ${tag#otelmemcache/}" >> "$GITHUB_OUTPUT"
-            echo "latest=false"                       >> "$GITHUB_OUTPUT"
-            ;;
-          v*)
-            echo "module=."      >> "$GITHUB_OUTPUT"
-            echo "version=$tag"  >> "$GITHUB_OUTPUT"
-            echo "title=$tag"    >> "$GITHUB_OUTPUT"
-            echo "latest=true"   >> "$GITHUB_OUTPUT"
-            ;;
-        esac
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::the tagged commit $GITHUB_SHA is not on main: tag the release PR's merge commit"
+          exit 1
+        fi
 
     # A replace directive is ignored outside the main module, so what a consumer
     # of otelmemcache actually resolves is this require line. If it names a
@@ -61,18 +113,48 @@ jobs:
     # taken back.
     - name: Check otelmemcache requires a tagged core version
       if: steps.tag.outputs.module == 'otelmemcache'
+      env:
+        VERSION: ${{ steps.tag.outputs.version }}
       run: |
         required=$(go mod edit -json otelmemcache/go.mod |
           jq -r '.Require[] | select(.Path == "github.com/pior/memcache") | .Version')
-        if [ "$required" != '${{ steps.tag.outputs.version }}' ]; then
-          echo "otelmemcache/go.mod requires github.com/pior/memcache $required," \
-               "expected ${{ steps.tag.outputs.version }} (the two modules release in lockstep)"
+        if [ "$required" != "$VERSION" ]; then
+          echo "::error::otelmemcache/go.mod requires github.com/pior/memcache $required, expected $VERSION (the two modules release in lockstep)"
           exit 1
         fi
-        if ! git rev-parse -q --verify "refs/tags/$required" >/dev/null; then
-          echo "github.com/pior/memcache $required is not tagged; push that tag first"
+        if ! git rev-parse -q --verify "refs/tags/$required^{commit}" >/dev/null; then
+          echo "::error::github.com/pior/memcache $required is not tagged: push that tag first"
           exit 1
         fi
+
+    - name: Extract the changelog section
+      id: notes
+      env:
+        VERSION: ${{ steps.tag.outputs.version }}
+      run: |
+        heading="## [${VERSION#v}] - "
+        date=$(awk -v heading="$heading" 'index($0, heading) == 1 { print substr($0, length(heading) + 1); exit }' CHANGELOG.md)
+        if ! [[ $date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+          echo "::error::CHANGELOG.md needs a section headed '${heading}YYYY-MM-DD' with the release date, found '$date'"
+          exit 1
+        fi
+
+        awk -v heading="$heading" '
+          index($0, heading) == 1 { inside = 1; next }
+          inside && (/^## / || /^\[[^]]+\]: /) { exit }
+          inside { print }
+        ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+        if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+          echo "::error::the CHANGELOG.md section for $VERSION is empty"
+          exit 1
+        fi
+
+        delimiter="notes_$(openssl rand -hex 16)"
+        {
+          echo "notes<<$delimiter"
+          cat "$RUNNER_TEMP/notes.md"
+          echo "$delimiter"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Verify dependencies
       working-directory: ${{ steps.tag.outputs.module }}
@@ -87,26 +169,34 @@ jobs:
       env:
         MEMCACHE_SERVERS: 127.0.0.1:11211
 
-    - name: Extract the changelog section
-      id: notes
-      run: |
-        version='${{ steps.tag.outputs.version }}'
-        awk -v heading="## [${version#v}]" '
-          index($0, heading) == 1 { inside = 1; next }
-          inside && (/^## / || /^\[[^]]+\]: /) { exit }
-          inside { print }
-        ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
-        if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
-          echo "CHANGELOG.md has no section for $version"
-          exit 1
-        fi
+  release:
+    name: Publish ${{ github.ref_name }}
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
+    steps:
+    # A re-run after the release was created, for instance to retry a job that
+    # failed afterwards, finds it there and has nothing left to do.
     - name: Create the GitHub release
       env:
         GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ github.ref_name }}
+        TITLE: ${{ needs.verify.outputs.title }}
+        PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        LATEST: ${{ needs.verify.outputs.latest }}
+        NOTES: ${{ needs.verify.outputs.notes }}
       run: |
-        gh release create '${{ github.ref_name }}' \
-          --verify-tag \
-          --title '${{ steps.tag.outputs.title }}' \
-          --notes-file "$RUNNER_TEMP/notes.md" \
-          --latest='${{ steps.tag.outputs.latest }}'
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          echo "::notice::the release for $TAG already exists, nothing to do"
+          exit 0
+        fi
+
+        printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+        args=(--verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --latest="$LATEST")
+        if [ "$PRERELEASE" = true ]; then
+          args+=(--prerelease)
+        fi
+        gh release create "$TAG" "${args[@]}"

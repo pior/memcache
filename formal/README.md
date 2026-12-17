@@ -10,7 +10,9 @@ honest by the seeded mutants below.
 ## Running
 
 `bud formal` checks every model; `bud formal formal/<model>` checks one.
-CI runs the same script (`.github/workflows/formal.yml`).
+CI runs the same script (`.github/workflows/formal.yml`) on `main`, and on a
+pull request that touches a model or a file holding modelled Go code. A model
+that starts covering a new file adds it to the workflow's `paths`.
 
 `formal/tlc.sh` needs a Java 11+ runtime (`bud up` installs Homebrew's
 `openjdk`; `JAVA_HOME` overrides it). It downloads `tla2tools.jar` v1.7.4 into
@@ -55,8 +57,7 @@ regression test, like any other bug.
 
 | Model | Go code | Properties |
 |-------|---------|------------|
-| `serverpools` | `serverPools.getOrCreate`, `closeAll`, `Client.Close` | no pool left open after `Close`; an operation started after `Close` gets `ErrClientClosed`; termination |
 | `connsync` | `Connection.Execute`, `ExecuteBatch`, `checkExecutable`, `ServerPool.execRequestDirect`, `execBatchDirect`, `Commands.executeBatch`, `meta.ShouldCloseConnection` | no reply reaches a request it was not produced for; no connection returns to the pool owing a reply; a batch never holds more replies than requests |
+| `lifecycle` | `Client.Execute` (entry check, routing), `serverPools.getOrCreate`, `reapDeparted`, `closeAll`, `Client.Close`, `maintenanceLoop`, `runMaintenancePass`, `ServerPool.acquireHealthy`, `checkIdleConnections`, puddle | no connection or pool left after `Close`; a reaped pool is closed; an operation issued after `Close` gets `ErrClientClosed`; capacity; reaping grace; `Close` returns |
 
-Planned: the full pool lifecycle with reaping and the maintenance pass, and
-breaker timeout attribution.
+Planned: breaker timeout attribution.

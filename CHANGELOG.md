@@ -8,6 +8,12 @@ listed under "Changed" or "Removed". See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The documented minimum memcached version is 1.6.20, the oldest release the
+  test suite passes against. CI now also runs it against 1.6.20, 1.6.39,
+  1.6.45 and the latest release.
+
 ## [0.1.0] - 2026-12-18
 
 First tagged release. The meta protocol implementation and the client's failure

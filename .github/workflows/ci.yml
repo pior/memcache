@@ -19,7 +19,7 @@ jobs:
 
     services:
       memcached:
-        image: memcached:latest
+        image: memcached:1.6.47
         ports:
           - 11211:11211
         options: >-
@@ -55,6 +55,41 @@ jobs:
       run: go test -v -race ./...
       env:
         MEMCACHE_SERVERS: 127.0.0.1:11211
+
+  # The whole suite against other memcached releases: the oldest that passes,
+  # the last before the 1.6.40 parser rewrite, the last before the 1.6.46 fix
+  # of a bad ms length, and the newest. Tests of behaviour a release predates
+  # skip themselves (skipBeforeMemcached).
+  memcached:
+    name: Test (memcached ${{ matrix.memcached-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        memcached-version: ['1.6.20', '1.6.39', '1.6.45', 'latest']
+
+    services:
+      memcached:
+        image: memcached:${{ matrix.memcached-version }}
+        ports:
+          - 11211:11211
+        options: >-
+          --health-cmd "timeout 5 bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/11211'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'
+
+    - name: Run tests
+      run: go test -v -race ./...
 
   lint:
     name: Lint

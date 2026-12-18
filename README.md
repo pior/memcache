@@ -23,7 +23,7 @@ services that need more from their cache path:
 
 | | pior/memcache | bradfitz/gomemcache |
 |---|---|---|
-| Protocol | meta (memcached 1.6+) | legacy text |
+| Protocol | meta (memcached 1.6.20+) | legacy text |
 | Timeouts | per-call `context.Context`, plus a per-operation I/O bound that cannot be disabled | client-wide `Timeout` |
 | Connection pooling | bounded pool with connection lifetime/idle limits, health checks, and pool metrics | free-list of idle connections, unbounded when busy |
 | Key distribution | rendezvous hashing by default: reordering the server list never remaps keys, adding or removing one server moves ~1/N of keys — plus a cheaper jump-hash selector, or your own | CRC32 modulo: any change to the server list remaps most keys |
@@ -422,8 +422,10 @@ on every PR), the client is validated with:
 ## Requirements
 
 - Go 1.26+
-- Memcached 1.6+ (with meta protocol support); **1.6.46 or later is
-  recommended**. Tested against 1.6.47.
+- Memcached 1.6.20+; **1.6.46 or later is recommended**. CI runs the tests
+  against 1.6.20, 1.6.39, 1.6.45, 1.6.47 and the latest release. Before
+  1.6.20, `Append` and `Prepend` with `CreateOnMiss` do not create the item;
+  1.6.15 and earlier fail more of the suite.
 
 Older servers have bugs that can break the stream between client and server.
 The client guards against those it can see; the rest need the upgrade:

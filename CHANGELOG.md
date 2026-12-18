@@ -8,7 +8,7 @@ listed under "Changed" or "Removed". See [RELEASING.md](RELEASING.md).
 
 ## [Unreleased]
 
-## [0.1.0] - YYYY-MM-DD
+## [0.1.0] - 2026-12-18
 
 First tagged release. The meta protocol implementation and the client's failure
 handling have been validated under sustained load and injected faults — see

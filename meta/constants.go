@@ -312,12 +312,13 @@ const (
 	// FlagReturnKey returns the key in response
 	FlagReturnKey FlagType = 'k'
 
-	// FlagOpaque is followed by token (max 32 bytes) for request matching
+	// FlagOpaque is followed by token (max MaxOpaqueLength bytes) for request matching
 	// Format: O<token>
 	FlagOpaque FlagType = 'O'
 
-	// FlagQuiet suppresses nominal responses (HD, EN, NF)
-	// Errors are still returned
+	// FlagQuiet suppresses the nominal response, which depends on the command:
+	// EN for mg, HD for ms and md, HD and VA for ma.
+	// Errors and other responses are still returned
 	FlagQuiet FlagType = 'q'
 )
 
@@ -443,7 +444,9 @@ const (
 
 // Meta Delete specific flags
 const (
-	// FlagRemoveValue removes value but keeps metadata, resets client flags to 0
+	// FlagRemoveValue replaces the item with an empty value. Client flags
+	// become 0 and the TTL unlimited unless F and T are given; the CAS is kept
+	// unless E is given
 	// Format: x
 	FlagRemoveValue FlagType = 'x'
 )

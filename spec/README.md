@@ -1,172 +1,75 @@
 # Memcached Meta Protocol Specification
 
-This directory contains comprehensive documentation and experimental validation of the Memcached Meta Protocol.
+The meta protocol as memcached actually implements it, checked against a live
+server. Last verified against **memcached 1.6.47**, with the differences from
+1.6.38 onward recorded.
 
 ## Contents
 
-### Documentation
+- **[META_PROTOCOL_SPEC.md](./META_PROTOCOL_SPEC.md)**: the specification, with
+  every behaviour tied to the experiment case that shows it, and a table of
+  version differences
+- **[META_PROTOCOL_AI.md](./META_PROTOCOL_AI.md)**: the same facts in compact
+  tables, for an LLM context window
+- **[QUICK_REFERENCE.md](./QUICK_REFERENCE.md)**: common commands and patterns
+- **[experiments/](./experiments/)**: the cases, run against a live server
 
-- **[META_PROTOCOL_SPEC.md](./META_PROTOCOL_SPEC.md)** - Complete specification of the Meta Protocol (human-readable)
-  - Command reference for all meta commands (mg, ms, md, ma, me, mn)
-  - All flags with detailed behaviors (`h`, `l`, `u`, `x`, etc.)
-  - Response codes and semantics
-  - Edge cases and error handling
-  - Protocol error conditions with exact error messages
-  - Mixed text/meta protocol compatibility
-  - Arithmetic edge cases (overflow/underflow)
-  - Win flag lifecycle and state machine
-  - LRU and access tracking behaviors
-  - Pipelining guide
-  - Protocol limits and constraints
-  - Implementation notes
+## Experiments
 
-- **[META_PROTOCOL_AI.md](./META_PROTOCOL_AI.md)** - Token-optimized specification for AI agents
-  - Same comprehensive information as main spec
-  - Compact table-based format (63% fewer tokens)
-  - Optimized for LLM context windows
-  - All commands, flags, edge cases, and behaviors included
+`experiments/` is one Go program. Each case runs on its own connection with
+its own keys, sends raw protocol bytes, and compares each response with the
+behaviour the spec documents; a mismatch fails the case. The output is a wire
+transcript of every case.
 
-- **[QUICK_REFERENCE.md](./QUICK_REFERENCE.md)** - Quick lookup guide for common operations
+| File | Covers |
+|------|--------|
+| `01_mg.go` | `mg`: return flags, order, quiet, touch, `h`/`l`/`u`, vivify, recache, conditional fetch |
+| `02_ms.go` | `ms`: modes, CAS, `E`/`I`, TTL rules, quiet, payload errors, size limit |
+| `03_md.go` | `md`: delete, invalidate, `x`, CAS, quiet |
+| `04_ma.go` | `ma`: arithmetic, overflow, padding, auto-create, CAS, quiet, errors |
+| `05_keys.go` | keys, base64 keys, opaque tokens, `me`, `mn` |
+| `06_errors.go` | error responses and whether the connection survives them |
+| `07_pipeline.go` | pipelining, quiet batches, split writes |
+| `08_text.go` | text protocol commands on the same items and connection |
 
-### Experiments
+Run against a fresh container (needs Docker), writing
+`experiments/results/memcached-<version>.txt`:
 
-The `experiments/` directory contains Go programs that validate protocol behavior against a live memcached 1.6 server:
-
-1. **01_metaget_basic.go** - Meta Get (mg) command with all flags
-2. **02_metaset_modes.go** - Meta Set (ms) modes (set/add/replace/append/prepend)
-3. **03_metadelete.go** - Meta Delete (md) with invalidation and stale-while-revalidate
-4. **04_metaarithmetic.go** - Meta Arithmetic (ma) increment/decrement operations
-5. **05_edge_cases.go** - Protocol boundaries, long keys, empty values, base64 encoding
-6. **06_protocol_edge_cases.go** - Error conditions, protocol limits, mixed protocol, advanced flags (h/l/u/x)
-
-### Running Experiments
-
-To run the experiments, you need a memcached 1.6+ server running on localhost:11211.
-
-Using Docker:
 ```bash
-docker run -d --name memcached-test -p 11211:11211 memcached:1.6
+./experiments/run_all.sh            # the release the spec was verified against
+./experiments/run_all.sh 1.6.38     # any memcached image tag
 ```
 
-Then run any experiment:
+Or against a server of your own, which the run flushes first:
+
 ```bash
-go run experiments/01_metaget_basic.go
+cd experiments && go run . -addr 127.0.0.1:11211 [-run mg/]
 ```
 
-## Quick Command Reference
+The expectations are those of the latest verified release, so an older server
+fails the cases listed in the spec's
+[Version Differences](./META_PROTOCOL_SPEC.md#version-differences).
 
-| Command | Purpose | Example |
-|---------|---------|---------|
-| `mg` | Get item | `mg key v c t` |
-| `ms` | Set item | `ms key 5 T60\r\nvalue\r\n` |
-| `md` | Delete item | `md key` |
-| `ma` | Arithmetic | `ma counter v D5` |
-| `me` | Debug info | `me key` |
-| `mn` | No-op | `mn` |
+To verify a new release: run it, read every failing case's transcript, check
+the behaviour against the memcached source, and update the case and the spec
+together.
 
-## Response Codes
+## Findings a Client Must Handle
 
-| Code | Meaning |
-|------|---------|
-| `HD` | Success (header only) |
-| `VA` | Success with value |
-| `EN` | Not found (miss) |
-| `NF` | Not found (for operations) |
-| `NS` | Not stored |
-| `EX` | CAS mismatch (exists) |
-| `MN` | No-op response |
-
-## Key Features
-
-### Stampede Protection
-```
-mg key v N30  # Vivify on miss with 30s TTL
-→ VA 0 W      # Win flag grants exclusive recache rights
-```
-
-### Stale-While-Revalidate
-```
-md key I T30  # Mark stale, keep for 30s
-mg key v      # Returns with X (stale) and W (win) flags
-```
-
-### Early Recache
-```
-mg key v R30  # If TTL < 30s, get win flag
-→ VA 5 t25 W  # TTL is 25s, recache granted
-```
-
-### Pipelining with Quiet Mode
-```
-mg key1 v q
-mg key2 v q
-mg key3 v q
-mn           # Marks end of pipeline
-```
-
-## Implementation Checklist
-
-When implementing a Meta Protocol client:
-
-**Core Protocol:**
-- [ ] Parse 2-character response codes (HD, VA, EN, NF, EX, NS, MN, ME)
-- [ ] Handle flag ordering in responses (matches request order)
-- [ ] Validate key constraints (1-250 bytes, no whitespace unless base64)
-- [ ] Validate opaque tokens (≤32 bytes)
-- [ ] Support base64 keys (`b` flag)
-
-**Error Handling:**
-- [ ] Close connection on CLIENT_ERROR
-- [ ] Handle all error responses correctly
-- [ ] Detect duplicate/conflicting flags
-
-**Commands:**
-- [ ] Meta Get (mg) with all flags
-- [ ] Meta Set (ms) with all storage modes (set/add/replace/append/prepend)
-- [ ] Meta Delete (md) with invalidation
-- [ ] Meta Arithmetic (ma) with overflow/underflow handling
-- [ ] Meta Debug (me)
-- [ ] Meta No-Op (mn)
-
-**Advanced Features:**
-- [ ] Quiet mode (`q` flag)
-- [ ] Opaque tokens (`O` flag)
-- [ ] Stale-while-revalidate (`W`, `X`, `Z` flags)
-- [ ] CAS operations (`C`, `E`, `c` flags)
-- [ ] TTL operations (`T`, `t` flags)
-- [ ] LRU management (`h`, `l`, `u` flags)
-- [ ] Win flag lifecycle handling
-- [ ] Pipelining with quiet mode
-
-**Edge Cases:**
-- [ ] Arithmetic overflow (wraps to 0)
-- [ ] Arithmetic underflow (stops at 0)
-- [ ] Zero-length values
-- [ ] CAS value 0 (invalid)
-- [ ] Mixed text/meta protocol
-- [ ] Multiple spaces in commands (tolerated)
-
-## Testing Against Live Server
-
-The experiments in this directory serve as both documentation and test cases. They verify:
-
-- Basic command functionality (mg, ms, md, ma, me, mn)
-- All flag combinations and behaviors
-- Error conditions with exact error messages
-- Edge cases (empty values, long keys, base64 encoding, etc.)
-- CAS semantics including edge cases
-- Stale-while-revalidate complete lifecycle
-- Win flag state machine (W → Z → cleared)
-- Arithmetic overflow/underflow protection
-- Pipelining with quiet mode
-- Advanced flags (h, l, u, x)
-- Mixed text/meta protocol compatibility
-- Protocol limits and constraints
-
-All experiments have been validated against memcached 1.6.39.
+- `q` means different things per command: `mg` hides only `EN`, `ms`/`md` hide
+  `HD`, `ma` hides `HD` **and** `VA`.
+- An opaque token is at most 31 bytes: the server's 32-byte limit counts the `O`.
+- Flags are processed in token order: a `t` before `T` or `N` reports the old TTL.
+- `md key x` resets the client flags to 0 and the TTL to unlimited unless `F`/`T`
+  are given.
+- `ma` decrement stores a space-padded value when the number gets shorter.
+- `ms` data longer or shorter than `<datalen>` desynchronises the connection;
+  an invalid `<datalen>` closes it (1.6.46+).
+- The server accepts control characters, NUL and non-ASCII bytes in keys; the
+  protocol does not.
+- Since 1.6.40, `me <key> b` ignores `b` and `mn\n` (bare LF) is rejected.
 
 ## References
 
-- [Official Protocol Documentation](https://github.com/memcached/memcached/blob/master/doc/protocol.txt)
-- [Meta Protocol Wiki](https://github.com/memcached/memcached/wiki/MetaCommands)
-- [Memcached Docs](https://docs.memcached.org/protocols/meta/)
+- [Protocol documentation](https://github.com/memcached/memcached/blob/master/doc/protocol.txt)
+- [Meta commands wiki](https://github.com/memcached/memcached/wiki/MetaCommands)

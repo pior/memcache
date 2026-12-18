@@ -328,14 +328,15 @@ func (r *Request) GetFlagToken(flagType FlagType) (token []byte, ok bool) {
 // AddOpaque adds the 'O' flag with an opaque token for request/response matching.
 // Supported by: mg, ms, md, ma.
 // Typical use: correlate responses in pipelined requests.
-// Token: arbitrary string up to 32 bytes, e.g. "req-123", "abc".
+// Token: arbitrary string up to MaxOpaqueLength bytes, e.g. "req-123", "abc".
 // The flag is unconditionally added, even if already present.
 func (r *Request) AddOpaque(token string) *Request {
 	r.Flags.AddTokenString(FlagOpaque, token)
 	return r
 }
 
-// AddQuiet adds the 'q' flag to suppress nominal responses (HD, EN, NF).
+// AddQuiet adds the 'q' flag to suppress the nominal response: EN for mg,
+// HD for ms and md, HD and VA for ma.
 // Supported by: mg, ms, md, ma.
 // Typical use: pipelining multiple requests and using mn (noop) to detect end.
 // Error responses are still returned even with quiet mode.

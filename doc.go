@@ -1,5 +1,5 @@
 // Package memcache is a modern memcache client for Go implementing the
-// memcached meta protocol (version 1.6+).
+// memcached meta protocol (version 1.6.20+).
 //
 // The high-level [Client] is the recommended entry point. It provides
 // multi-server support with consistent key distribution, per-server circuit

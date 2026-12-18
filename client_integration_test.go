@@ -1,10 +1,13 @@
 package memcache
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"math"
+	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +23,41 @@ const (
 	testMemcacheAddr = "127.0.0.1:11211"
 )
 
-// createTestClient creates a client for integration testing
+// skipBeforeMemcached skips a test of server behaviour that the memcached at
+// testMemcacheAddr predates. CI runs the suite against older releases too.
+func skipBeforeMemcached(t *testing.T, minimum string) {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", testMemcacheAddr, time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+
+	_, err = conn.Write([]byte("version\r\n"))
+	require.NoError(t, err)
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+	version, ok := strings.CutPrefix(strings.TrimSpace(line), "VERSION ")
+	require.True(t, ok, "unexpected version reply %q", line)
+
+	if slices.Compare(versionNumbers(t, version), versionNumbers(t, minimum)) < 0 {
+		t.Skipf("needs memcached %s or later, the server runs %s", minimum, version)
+	}
+}
+
+// versionNumbers splits "1.6.47" into [1 6 47], ignoring a "-suffix".
+func versionNumbers(t *testing.T, version string) []int {
+	t.Helper()
+	version, _, _ = strings.Cut(version, "-")
+	var numbers []int
+	for part := range strings.SplitSeq(version, ".") {
+		n, err := strconv.Atoi(part)
+		require.NoError(t, err, "version %q", version)
+		numbers = append(numbers, n)
+	}
+	return numbers
+}
+
 // storeErr keeps a store's error for call sites that assert only on it.
 func storeErr(_ StoreResult, err error) error { return err }
 
@@ -1783,6 +1820,7 @@ func TestIntegration_FarFutureTTL(t *testing.T) {
 // flag, including for an item the request itself created. memcached 1.6.45 and
 // earlier returned that one raw, which the client rejects.
 func TestIntegration_ReturnedBase64Key(t *testing.T) {
+	skipBeforeMemcached(t, "1.6.46")
 	client := createTestClient(t)
 	ctx := context.Background()
 
@@ -1798,7 +1836,7 @@ func TestIntegration_ReturnedBase64Key(t *testing.T) {
 			token, _ := resp.Flags.Get(meta.FlagReturnKey)
 			returned = string(token)
 		})
-		require.NoError(t, err, "memcached before 1.6.46 returns this key raw")
+		require.NoError(t, err)
 		assert.Equal(t, key, returned)
 	}
 }
@@ -1806,6 +1844,7 @@ func TestIntegration_ReturnedBase64Key(t *testing.T) {
 // With C and v, mg sends the value only when the item's CAS differs from the
 // caller's: memcached 1.6.40 and later answer HD when it matches.
 func TestIntegration_GetUnlessCASMatches(t *testing.T) {
+	skipBeforeMemcached(t, "1.6.40")
 	client := createTestClient(t)
 	ctx := context.Background()
 	key := uniqueKey("it:mgC")

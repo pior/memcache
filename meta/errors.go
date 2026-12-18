@@ -16,7 +16,7 @@ import (
 //
 // Common causes:
 //   - Key length > 250 bytes
-//   - Opaque token > 32 bytes
+//   - Opaque token > MaxOpaqueLength (31) bytes
 //   - Invalid flag syntax
 //   - Size mismatch in data block
 //   - Conflicting mode flags

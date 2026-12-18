@@ -1,5 +1,7 @@
 # Meta Protocol Quick Reference
 
+Verified against memcached 1.6.47. Details and evidence: [META_PROTOCOL_SPEC.md](./META_PROTOCOL_SPEC.md).
+
 ## Commands
 
 ### Meta Get (mg)
@@ -13,6 +15,7 @@ mg key v          # Get value
 mg key v k c t    # Get value, key, CAS, TTL
 mg key v N60      # Vivify on miss (stampede protection)
 mg key v R30      # Early recache if TTL < 30s
+mg key v C123     # Value only if the CAS changed (1.6.40+)
 mg key v q        # Quiet mode (no EN on miss)
 mg key v O123     # With opaque token
 ```
@@ -46,6 +49,7 @@ md key               # Delete
 md key I T30         # Invalidate (mark stale) for 30s
 md key C123          # Delete with CAS check
 md key q             # Quiet mode
+md key x             # Empty the value (flags -> 0, TTL -> unlimited)
 ```
 
 ### Meta Arithmetic (ma)
@@ -65,9 +69,10 @@ ma counter v C123          # With CAS check
 
 ### Meta Debug (me)
 ```
-me <key> [b]\r\n
-→ ME <key> <metadata>\r\n
+me <key>\r\n
+→ ME <key> exp=<ttl> la=<s> cas=<n> fetch=<yes|no> cls=<id> size=<bytes>\r\n
 ```
+Since 1.6.40, `me <key> b` ignores `b` unless another token follows: `me <key> b x`.
 
 ### Meta No-Op (mn)
 ```
@@ -80,8 +85,8 @@ mn\r\n
 ### Universal Flags
 - `b` - Base64-encoded key
 - `k` - Return key in response
-- `O<token>` - Opaque token (max 32 bytes)
-- `q` - Quiet mode (suppress nominal responses)
+- `O<token>` - Opaque token (max 31 bytes: the limit of 32 counts the `O`)
+- `q` - Quiet mode: `mg` hides `EN`; `ms`/`md` hide `HD`; `ma` hides `HD` and `VA`
 
 ### Metadata Flags
 - `c` - Return/set CAS value
@@ -100,10 +105,10 @@ mn\r\n
 
 ### Mode Flags (ms)
 - `MS` - Set (default)
-- `ME` - Add (error if exists)
-- `MR` - Replace (error if missing)
-- `MA` - Append
-- `MP` - Prepend
+- `ME` - Add (`NS` if exists)
+- `MR` - Replace (`NS` if missing)
+- `MA` - Append (`NS` if missing, unless `N`)
+- `MP` - Prepend (`NS` if missing, unless `N`)
 - `I` - Invalidate mode (with CAS)
 
 ### Mode Flags (ma)
@@ -164,7 +169,7 @@ md key I T30\r\n
 
 # First client gets win
 mg key v c\r\n
-→ VA 5 c100 W X\r\n
+→ VA 5 c100 X W\r\n
   value\r\n
 
 # Others get already-won
@@ -175,7 +180,7 @@ mg key v c\r\n
 
 ### Early Recache
 ```
-mg key v R30\r\n
+mg key v t R30\r\n
 → VA 5 t25 W\r\n      # TTL=25s < 30s, win flag
   value\r\n
 ```
@@ -247,14 +252,15 @@ mg key v\r\n
 
 ## Constraints
 
-- **Key**: 1-250 bytes, no whitespace (unless base64)
-- **Value**: 0 to 1MB (default limit)
-- **TTL**: -1 (infinite), 0 (infinite), or positive seconds
-- **CAS**: 64-bit unsigned integer
+- **Key**: 1-250 bytes, no whitespace or control characters (unless base64; the limit applies to the encoded key)
+- **Value**: 1MB per item by default, header and key included
+- **TTL**: 0 or omitted is unlimited; up to 2592000 is relative seconds; above is a unix time; negative is already expired
+- **CAS**: 64-bit unsigned integer; `C0` never matches; `E0` lets the server assign
 - **Client Flags**: 32-bit unsigned integer
 - **Delta**: 64-bit unsigned integer
-- **Opaque**: Up to 32 bytes
-- **Arithmetic**: Values are uint64, decrement stops at 0
+- **Opaque**: Up to 31 bytes
+- **Flags per request**: 18 (20 tokens with command and key)
+- **Arithmetic**: Values are uint64, increment wraps, decrement stops at 0
 
 ## Tips
 

@@ -1,0 +1,1792 @@
+# memcached 1.6.47 at 127.0.0.1:21211
+
+=== PASS mg/hit-no-flags
+> ms mg-hit-no-flags 5\r\n
+> hello\r\n
+< HD\r\n
+> mg mg-hit-no-flags\r\n
+< HD\r\n
+
+=== PASS mg/value
+> ms mg-value 5\r\n
+> hello\r\n
+< HD\r\n
+> mg mg-value v\r\n
+< VA 5\r\n
+< hello\r\n
+
+=== PASS mg/each-return-flag
+> ms mg-each-return-flag 5 F30 T60\r\n
+> hello\r\n
+< HD\r\n
+> mg mg-each-return-flag k\r\n
+< HD kmg-each-return-flag\r\n
+> mg mg-each-return-flag c\r\n
+< HD c4\r\n
+> mg mg-each-return-flag f\r\n
+< HD f30\r\n
+> mg mg-each-return-flag s\r\n
+< HD s5\r\n
+> mg mg-each-return-flag t\r\n
+< HD t60\r\n
+> mg mg-each-return-flag h\r\n
+< HD h1\r\n
+> mg mg-each-return-flag l\r\n
+< HD l0\r\n
+> mg mg-each-return-flag Oabc\r\n
+< HD Oabc\r\n
+
+=== PASS mg/flags-returned-in-request-order
+> ms mg-flags-returned-in-request-order 5 F30 T60\r\n
+> hello\r\n
+< HD\r\n
+> mg mg-flags-returned-in-request-order k f c t s v\r\n
+< VA 5 kmg-flags-returned-in-request-order f30 c5 t60 s5\r\n
+< hello\r\n
+> mg mg-flags-returned-in-request-order v s t c f k\r\n
+< VA 5 s5 t60 c5 f30 kmg-flags-returned-in-request-order\r\n
+< hello\r\n
+> mg mg-flags-returned-in-request-order O1 s q k\r\n
+< HD O1 s5 kmg-flags-returned-in-request-order\r\n
+
+=== PASS mg/client-flags-full-uint32
+> ms mg-client-flags-full-uint32 1 F4294967295\r\n
+> x\r\n
+< HD\r\n
+> mg mg-client-flags-full-uint32 f\r\n
+< HD f4294967295\r\n
+
+=== PASS mg/ttl-unlimited-is-minus-one
+> ms mg-ttl-unlimited-is-minus-one 1\r\n
+> x\r\n
+< HD\r\n
+> mg mg-ttl-unlimited-is-minus-one t\r\n
+< HD t-1\r\n
+
+=== PASS mg/miss
+> mg mg-miss v\r\n
+< EN\r\n
+> mg mg-miss\r\n
+< EN\r\n
+
+=== PASS mg/miss-reflects-only-O-and-k
+> mg mg-miss-reflects-only-O-and-k v s t c f O123 k\r\n
+< EN O123 kmg-miss-reflects-only-O-and-k\r\n
+
+=== PASS mg/quiet-hides-miss-only
+# miss: EN is suppressed, mn proves the server moved on
+> mg mg-quiet-hides-miss-only v q\r\n
+> mn\r\n
+< MN\r\n
+> ms mg-quiet-hides-miss-only 5\r\n
+> hello\r\n
+< HD\r\n
+# hits are still returned, with or without v
+> mg mg-quiet-hides-miss-only v q\r\n
+> mg mg-quiet-hides-miss-only q\r\n
+> mn\r\n
+< VA 5\r\n
+< hello\r\n
+< HD\r\n
+< MN\r\n
+
+=== PASS mg/touch-T-updates-ttl
+> ms mg-touch-T-updates-ttl 1 T100\r\n
+> x\r\n
+< HD\r\n
+# t is evaluated in token order: before T it shows the old TTL, after T the new one
+> mg mg-touch-T-updates-ttl t T30\r\n
+< HD t100\r\n
+> mg mg-touch-T-updates-ttl T60 t\r\n
+< HD t60\r\n
+> mg mg-touch-T-updates-ttl t\r\n
+< HD t60\r\n
+# T0 makes the item unlimited
+> mg mg-touch-T-updates-ttl T0 t\r\n
+< HD t-1\r\n
+
+=== PASS mg/touch-T-on-miss
+> mg mg-touch-T-on-miss T30\r\n
+< EN\r\n
+
+=== PASS mg/hit-before-h
+> ms mg-hit-before-h 1\r\n
+> x\r\n
+< HD\r\n
+# h reports the state before this request
+> mg mg-hit-before-h h\r\n
+< HD h0\r\n
+> mg mg-hit-before-h h\r\n
+< HD h1\r\n
+# a set resets it
+> ms mg-hit-before-h 1\r\n
+> y\r\n
+< HD\r\n
+> mg mg-hit-before-h h\r\n
+< HD h0\r\n
+# a fetch without v still counts as a hit
+> ms mg-hit-before-h 1\r\n
+> z\r\n
+< HD\r\n
+> mg mg-hit-before-h\r\n
+< HD\r\n
+> mg mg-hit-before-h h\r\n
+< HD h1\r\n
+
+=== PASS mg/last-access-l
+> ms mg-last-access-l 1\r\n
+> x\r\n
+< HD\r\n
+> mg mg-last-access-l l\r\n
+< HD l0\r\n
+# sleep 2.1s
+# l reports the time before this request
+> mg mg-last-access-l l\r\n
+< HD l2\r\n
+# an access refreshes the time at most once per 60s (ITEM_UPDATE_INTERVAL), so it reads the same
+> mg mg-last-access-l l\r\n
+< HD l2\r\n
+
+=== PASS mg/no-bump-u
+> ms mg-no-bump-u 1\r\n
+> x\r\n
+< HD\r\n
+# sleep 2.1s
+# u neither marks the item fetched nor updates its access time
+> mg mg-no-bump-u u h l v\r\n
+< VA 1 h0 l2\r\n
+< x\r\n
+> mg mg-no-bump-u u h l\r\n
+< HD h0 l2\r\n
+> mg mg-no-bump-u h l\r\n
+< HD h0 l2\r\n
+# the access above marked it fetched; its time was refreshed less than 60s ago
+> mg mg-no-bump-u h l\r\n
+< HD h1 l2\r\n
+
+=== PASS mg/vivify-N
+# a miss with N creates an empty item and wins
+> mg mg-vivify-N s v N30 t\r\n
+< VA 0 s0 t30 W\r\n
+< \r\n
+# later requests see Z, with or without N
+> mg mg-vivify-N v N30\r\n
+< VA 0 Z\r\n
+< \r\n
+> mg mg-vivify-N c\r\n
+< HD c15 Z\r\n
+# a set clears the token
+> ms mg-vivify-N 5\r\n
+> fresh\r\n
+< HD\r\n
+> mg mg-vivify-N v N30\r\n
+< VA 5\r\n
+< fresh\r\n
+
+=== PASS mg/vivify-N-ttl-depends-on-token-order
+# flags are applied in token order: a t before N sees the stub before N sets its TTL
+> mg mg-vivify-N-ttl-depends-on-token-order t N30\r\n
+< HD t-1 W\r\n
+> mg mg-vivify-N-ttl-depends-on-token-order t\r\n
+< HD t30 Z\r\n
+
+=== PASS mg/vivify-N-without-v
+> mg mg-vivify-N-without-v N30\r\n
+< HD W\r\n
+> mg mg-vivify-N-without-v N30\r\n
+< HD Z\r\n
+
+=== PASS mg/vivify-N-uses-E-cas
+> mg mg-vivify-N-uses-E-cas N30 E777 c\r\n
+< HD c777 W\r\n
+
+=== PASS mg/vivify-N-stub-expires
+> mg mg-vivify-N-stub-expires N1\r\n
+< HD W\r\n
+# sleep 2.5s
+# the stub expired with its TTL, the next N wins again
+> mg mg-vivify-N-stub-expires N1\r\n
+< HD W\r\n
+
+=== PASS mg/vivify-N-quiet
+# q does not hide a vivify: the created item is a hit
+> mg mg-vivify-N-quiet N30 q\r\n
+> mn\r\n
+< HD W\r\n
+< MN\r\n
+
+=== PASS mg/recache-R
+> ms mg-recache-R 1 T10\r\n
+> x\r\n
+< HD\r\n
+# remaining TTL 10 >= 5: no win
+> mg mg-recache-R R5 t\r\n
+< HD t10\r\n
+# remaining TTL 10 < 30: win, then Z for everyone else
+> mg mg-recache-R R30 t\r\n
+< HD t10 W\r\n
+> mg mg-recache-R R30 t\r\n
+< HD t10 Z\r\n
+> mg mg-recache-R t\r\n
+< HD t10 Z\r\n
+
+=== PASS mg/recache-R-ignores-unlimited-ttl
+> ms mg-recache-R-ignores-unlimited-ttl 1\r\n
+> x\r\n
+< HD\r\n
+> mg mg-recache-R-ignores-unlimited-ttl R30\r\n
+< HD\r\n
+
+=== PASS mg/conditional-fetch-C
+> ms mg-conditional-fetch-C 5 T100\r\n
+> hello\r\n
+< HD\r\n
+> mg mg-conditional-fetch-C c\r\n
+< HD c24\r\n
+# C matching: the value is withheld and the status is HD
+> mg mg-conditional-fetch-C v C24\r\n
+< HD\r\n
+> mg mg-conditional-fetch-C v c s C24\r\n
+< HD c24 s5\r\n
+# C not matching: the value is sent
+> mg mg-conditional-fetch-C v C1\r\n
+< VA 5\r\n
+< hello\r\n
+# other flags apply either way: T updates the TTL on a match
+> mg mg-conditional-fetch-C v C24 T30 t\r\n
+< HD t30\r\n
+# C without v changes nothing
+> mg mg-conditional-fetch-C C24\r\n
+< HD\r\n
+> mg mg-conditional-fetch-C C1\r\n
+< HD\r\n
+# C on a miss
+> mg mg-conditional-fetch-C-missing v C24\r\n
+< EN\r\n
+
+=== PASS mg/proxy-hints-P-L-ignored
+> ms mg-proxy-hints-P-L-ignored 1\r\n
+> x\r\n
+< HD\r\n
+> mg mg-proxy-hints-P-L-ignored Pfoo Lbar v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS mg/accepts-flags-of-other-commands
+> ms mg-accepts-flags-of-other-commands 1\r\n
+> x\r\n
+< HD\r\n
+# the flag parser is shared: ms/md/ma flags are accepted and ignored by mg
+> mg mg-accepts-flags-of-other-commands F5 M+ D3 J4 I x v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS mg/opaque-is-any-token
+> ms mg-opaque-is-any-token 1\r\n
+> x\r\n
+< HD\r\n
+> mg mg-opaque-is-any-token O\r\n
+< HD O\r\n
+> mg mg-opaque-is-any-token O!@#$%^&*()\r\n
+< HD O!@#$%^&*()\r\n
+
+=== PASS ms/set
+> ms ms-set 5\r\n
+> hello\r\n
+< HD\r\n
+> ms ms-set 5 MS\r\n
+> world\r\n
+< HD\r\n
+> mg ms-set v\r\n
+< VA 5\r\n
+< world\r\n
+
+=== PASS ms/zero-length-value
+> ms ms-zero-length-value 0\r\n
+> \r\n
+< HD\r\n
+> mg ms-zero-length-value v s\r\n
+< VA 0 s0\r\n
+< \r\n
+
+=== PASS ms/binary-value
+> ms ms-binary-value 9\r\n
+> a\r\n
+> b\x00c\n
+> d\r\r\n
+< HD\r\n
+> mg ms-binary-value v\r\n
+< VA 9\r\n
+< a\r\n
+< b\x00c\n
+< d\r\r\n
+
+=== PASS ms/return-flags
+> ms ms-return-flags 5 c k s O9\r\n
+> hello\r\n
+< HD c32 kms-return-flags s5 O9\r\n
+> ms ms-return-flags 5 O9 s k c\r\n
+> hello\r\n
+< HD O9 s5 kms-return-flags c33\r\n
+
+=== PASS ms/return-flags-not-for-ms
+# t, f, v, h, l are accepted but return nothing on ms
+> ms ms-return-flags-not-for-ms 5 t f v h l\r\n
+> hello\r\n
+< HD\r\n
+
+=== PASS ms/client-flags-F
+> ms ms-client-flags-F 1 F123\r\n
+> x\r\n
+< HD\r\n
+> mg ms-client-flags-F f\r\n
+< HD f123\r\n
+# omitted F resets the flags to 0
+> ms ms-client-flags-F 1\r\n
+> x\r\n
+< HD\r\n
+> mg ms-client-flags-F f\r\n
+< HD f0\r\n
+> ms ms-client-flags-F 1 F4294967295\r\n
+> x\r\n
+< HD\r\n
+> mg ms-client-flags-F f\r\n
+< HD f4294967295\r\n
+
+=== PASS ms/client-flags-F-invalid
+# the payload is swallowed after a flag error: the connection stays usable
+> ms ms-client-flags-F-invalid 1 F4294967296\r\n
+> x\r\n
+< CLIENT_ERROR bad command line format\r\n
+> ms ms-client-flags-F-invalid 1 F-1\r\n
+> x\r\n
+< CLIENT_ERROR bad command line format\r\n
+> ms ms-client-flags-F-invalid 1 Fabc\r\n
+> x\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+> mg ms-client-flags-F-invalid\r\n
+< EN\r\n
+
+=== PASS ms/ttl-T
+> ms ms-ttl-T 1 T60\r\n
+> x\r\n
+< HD\r\n
+> mg ms-ttl-T t\r\n
+< HD t60\r\n
+> ms ms-ttl-T 1 T0\r\n
+> x\r\n
+< HD\r\n
+> mg ms-ttl-T t\r\n
+< HD t-1\r\n
+# an ms without T replaces the TTL with unlimited
+> ms ms-ttl-T 1 T60\r\n
+> x\r\n
+< HD\r\n
+> ms ms-ttl-T 1\r\n
+> y\r\n
+< HD\r\n
+> mg ms-ttl-T t\r\n
+< HD t-1\r\n
+
+=== PASS ms/ttl-T-expiry
+> ms ms-ttl-T-expiry 1 T1\r\n
+> x\r\n
+< HD\r\n
+# sleep 2.5s
+> mg ms-ttl-T-expiry v\r\n
+< EN\r\n
+
+=== PASS ms/ttl-T-negative-expires-immediately
+> ms ms-ttl-T-negative-expires-immediately 1 T-1\r\n
+> x\r\n
+< HD\r\n
+> mg ms-ttl-T-negative-expires-immediately v\r\n
+< EN\r\n
+
+=== PASS ms/ttl-T-over-30-days-is-absolute
+# 2592001 is past 30 days, so a unix time in 1970: already expired
+> ms ms-ttl-T-over-30-days-is-absolute 1 T2592001\r\n
+> x\r\n
+< HD\r\n
+> mg ms-ttl-T-over-30-days-is-absolute v\r\n
+< EN\r\n
+> ms ms-ttl-T-over-30-days-is-absolute 1 T1797622414\r\n
+> x\r\n
+< HD\r\n
+> mg ms-ttl-T-over-30-days-is-absolute t\r\n
+< HD t3600\r\n
+
+=== PASS ms/add-ME
+> ms ms-add-ME 5 ME\r\n
+> first\r\n
+< HD\r\n
+> ms ms-add-ME 5 ME\r\n
+> again\r\n
+< NS\r\n
+> mg ms-add-ME v\r\n
+< VA 5\r\n
+< first\r\n
+
+=== PASS ms/replace-MR
+> ms ms-replace-MR 1 MR\r\n
+> x\r\n
+< NS\r\n
+> mg ms-replace-MR\r\n
+< EN\r\n
+> ms ms-replace-MR 1\r\n
+> x\r\n
+< HD\r\n
+> ms ms-replace-MR 1 MR\r\n
+> y\r\n
+< HD\r\n
+> mg ms-replace-MR v\r\n
+< VA 1\r\n
+< y\r\n
+
+=== PASS ms/append-MA-prepend-MP
+> ms ms-append-MA-prepend-MP 3 F7 T100\r\n
+> mid\r\n
+< HD\r\n
+> ms ms-append-MA-prepend-MP 2 MA s\r\n
+> >>\r\n
+< HD s5\r\n
+> ms ms-append-MA-prepend-MP 2 MP s\r\n
+> <<\r\n
+< HD s7\r\n
+# append/prepend keep the client flags and TTL of the item, and ignore F and T
+> ms ms-append-MA-prepend-MP 1 MA F9 T5\r\n
+> !\r\n
+< HD\r\n
+> mg ms-append-MA-prepend-MP v f t\r\n
+< VA 8 f7 t100\r\n
+< <<mid>>!\r\n
+
+=== PASS ms/append-prepend-on-miss
+> ms ms-append-prepend-on-miss 1 MA\r\n
+> x\r\n
+< NS\r\n
+> ms ms-append-prepend-on-miss 1 MP\r\n
+> x\r\n
+< NS\r\n
+> mg ms-append-prepend-on-miss\r\n
+< EN\r\n
+
+=== PASS ms/append-prepend-vivify-N
+> ms ms-append-prepend-vivify-N 3 MA N60\r\n
+> abc\r\n
+< HD\r\n
+> mg ms-append-prepend-vivify-N v t\r\n
+< VA 3 t60\r\n
+< abc\r\n
+> ms ms-append-prepend-vivify-N-p 3 MP N60\r\n
+> abc\r\n
+< HD\r\n
+> mg ms-append-prepend-vivify-N-p v t\r\n
+< VA 3 t60\r\n
+< abc\r\n
+# N on a hit is ignored: the TTL is kept
+> ms ms-append-prepend-vivify-N 3 MA N5\r\n
+> def\r\n
+< HD\r\n
+> mg ms-append-prepend-vivify-N v t\r\n
+< VA 6 t60\r\n
+< abcdef\r\n
+
+=== PASS ms/mode-tokens
+# lowercase modes are invalid
+> ms ms-mode-tokens 1 Ms\r\n
+> x\r\n
+< CLIENT_ERROR invalid mode for ms M token\r\n
+> ms ms-mode-tokens 1 MX\r\n
+> x\r\n
+< CLIENT_ERROR invalid mode for ms M token\r\n
+> ms ms-mode-tokens 1 M\r\n
+> x\r\n
+< CLIENT_ERROR invalid mode for ms M token\r\n
+# only the first character of the mode token is read
+> ms ms-mode-tokens 1 MSet\r\n
+> x\r\n
+< HD\r\n
+# the payload was swallowed after each error
+> mn\r\n
+< MN\r\n
+
+=== PASS ms/cas-C
+> ms ms-cas-C 1\r\n
+> x\r\n
+< HD\r\n
+> mg ms-cas-C c\r\n
+< HD c61\r\n
+> ms ms-cas-C 1 C61 c\r\n
+> y\r\n
+< HD c62\r\n
+# the old CAS no longer matches
+> ms ms-cas-C 1 C61\r\n
+> z\r\n
+< EX\r\n
+> mg ms-cas-C v\r\n
+< VA 1\r\n
+< y\r\n
+
+=== PASS ms/cas-C-on-miss
+> ms ms-cas-C-on-miss 1 C12345\r\n
+> x\r\n
+< NF\r\n
+
+=== PASS ms/cas-C0
+> ms ms-cas-C0 1\r\n
+> x\r\n
+< HD\r\n
+# C0 is a compare against 0, which no stored item has
+> ms ms-cas-C0 1 C0\r\n
+> y\r\n
+< EX\r\n
+> ms ms-cas-C0-missing 1 C0\r\n
+> y\r\n
+< NF\r\n
+
+=== PASS ms/cas-C-with-modes
+> ms ms-cas-C-with-modes 1\r\n
+> x\r\n
+< HD\r\n
+> mg ms-cas-C-with-modes c\r\n
+< HD c68\r\n
+# append honours C
+> ms ms-cas-C-with-modes 1 MA C1\r\n
+> y\r\n
+< EX\r\n
+> ms ms-cas-C-with-modes 1 MA C68\r\n
+> y\r\n
+< HD\r\n
+> mg ms-cas-C-with-modes c\r\n
+< HD c70\r\n
+# replace with C behaves as cas
+> ms ms-cas-C-with-modes 1 MR C1\r\n
+> z\r\n
+< EX\r\n
+> ms ms-cas-C-with-modes 1 MR C70\r\n
+> z\r\n
+< HD\r\n
+# add with C on an existing item is NS whatever the CAS
+> ms ms-cas-C-with-modes 1 ME C1\r\n
+> w\r\n
+< NS\r\n
+# on a missing item: replace is NF, append is NS, add stores
+> ms ms-cas-C-with-modes-r 1 MR C1\r\n
+> w\r\n
+< NF\r\n
+> ms ms-cas-C-with-modes-a 1 MA C1\r\n
+> w\r\n
+< NS\r\n
+> ms ms-cas-C-with-modes-e 1 ME C1\r\n
+> w\r\n
+< HD\r\n
+
+=== PASS ms/explicit-cas-E
+> ms ms-explicit-cas-E 1 E12345 c\r\n
+> x\r\n
+< HD c12345\r\n
+> mg ms-explicit-cas-E c\r\n
+< HD c12345\r\n
+# E combined with C: compare against the old, store the new
+> ms ms-explicit-cas-E 1 C12345 E99999 c\r\n
+> y\r\n
+< HD c99999\r\n
+# E0 means no override: the server assigns the next CAS
+> ms ms-explicit-cas-E 1 E0 c\r\n
+> z\r\n
+< HD c77\r\n
+
+=== PASS ms/invalidate-I
+> ms ms-invalidate-I 2 E200\r\n
+> v2\r\n
+< HD\r\n
+# I with a CAS lower than the item's: stored, but marked stale
+> ms ms-invalidate-I 2 C100 I E150\r\n
+> v1\r\n
+< HD\r\n
+> mg ms-invalidate-I v c\r\n
+< VA 2 c150 X W\r\n
+< v1\r\n
+# I with a mismatching higher CAS is still EX
+> ms ms-invalidate-I 2 C999 I\r\n
+> v3\r\n
+< EX\r\n
+# I without C has no effect
+> ms ms-invalidate-I-noc 1 I\r\n
+> v\r\n
+< HD\r\n
+> mg ms-invalidate-I-noc v\r\n
+< VA 1\r\n
+< v\r\n
+
+=== PASS ms/quiet-q
+# q hides HD only
+> ms ms-quiet-q 1 q\r\n
+> x\r\n
+> ms ms-quiet-q 1 q ME\r\n
+> x\r\n
+> ms ms-quiet-q-miss 1 q MR\r\n
+> x\r\n
+> ms ms-quiet-q 1 q C1\r\n
+> x\r\n
+> mn\r\n
+< NS\r\n
+< NS\r\n
+< EX\r\n
+< MN\r\n
+
+=== PASS ms/datalen-invalid-closes
+# an unparsable length closes the connection, as the payload cannot be skipped
+> ms ms-datalen-invalid-closes abc\r\n
+< CLIENT_ERROR bad command line format\r\n
+< <connection closed>
+# (reconnected)
+> ms ms-datalen-invalid-closes -1\r\n
+< CLIENT_ERROR bad command line format\r\n
+< <connection closed>
+
+=== PASS ms/datalen-missing
+# without a length there is no payload to skip: the connection stays open
+> ms ms-datalen-missing\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS ms/data-longer-than-datalen
+# the server reads datalen+2 bytes and expects them to end in CRLF
+> ms ms-data-longer-than-datalen 3\r\n
+> hello\r\n
+< CLIENT_ERROR bad data chunk\r\n
+# the bytes after the chunk are parsed as commands: here the trailing CRLF, an empty line
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+> mg ms-data-longer-than-datalen\r\n
+< EN\r\n
+
+=== PASS ms/data-shorter-than-datalen
+# the server waits for the missing bytes, and takes the next command as data
+> ms ms-data-shorter-than-datalen 12\r\n
+> hello\r\n
+< <no response>
+> mg ab\r\n
+< HD\r\n
+> mg ms-data-shorter-than-datalen v\r\n
+< VA 12\r\n
+< hello\r\n
+< mg ab\r\n
+
+=== PASS ms/data-without-crlf
+> ms ms-data-without-crlf 5\r\n
+> helloXY
+< CLIENT_ERROR bad data chunk\r\n
+> mn\r\n
+< MN\r\n
+> ms ms-data-without-crlf 5\r\n
+> hello\n
+< <no response>
+
+=== PASS ms/too-large
+# over the 1MB item size: the payload is swallowed and the connection stays usable
+> ms ms-too-large 2097152\r\n
+> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...<2097179 bytes total>...xxxxxxxxxxxxxxxxxx\r\n
+< SERVER_ERROR object too large for cache\r\n
+> mn\r\n
+< MN\r\n
+> mg ms-too-large\r\n
+< EN\r\n
+
+=== PASS ms/too-large-removes-old-value
+> ms ms-too-large-removes-old-value 3\r\n
+> old\r\n
+< HD\r\n
+> ms ms-too-large-removes-old-value 2097152\r\n
+> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...<2097197 bytes total>...xxxxxxxxxxxxxxxxxx\r\n
+< SERVER_ERROR object too large for cache\r\n
+# a failed set deletes the existing item, so that it cannot go stale
+> mg ms-too-large-removes-old-value v\r\n
+< EN\r\n
+
+=== PASS ms/largest-value
+# the 1MB limit includes the item header and key
+> ms ms-largest-value 1048576\r\n
+> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...<1048607 bytes total>...xxxxxxxxxxxxxxxxxx\r\n
+< SERVER_ERROR object too large for cache\r\n
+> ms ms-largest-value 1048064\r\n
+> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...<1048095 bytes total>...xxxxxxxxxxxxxxxxxx\r\n
+< HD\r\n
+> mg ms-largest-value s\r\n
+< HD s1048064\r\n
+
+=== PASS md/delete
+> ms md-delete 1\r\n
+> x\r\n
+< HD\r\n
+> md md-delete\r\n
+< HD\r\n
+> mg md-delete\r\n
+< EN\r\n
+> md md-delete\r\n
+< NF\r\n
+
+=== PASS md/return-flags
+> ms md-return-flags 1\r\n
+> x\r\n
+< HD\r\n
+> md md-return-flags k O5\r\n
+< HD kmd-return-flags O5\r\n
+# NF reflects them too
+> md md-return-flags O5 k\r\n
+< NF O5 kmd-return-flags\r\n
+# c, s, t, f, v are accepted and return nothing
+> ms md-return-flags 1\r\n
+> x\r\n
+< HD\r\n
+> md md-return-flags c s t f v\r\n
+< HD\r\n
+
+=== PASS md/quiet-q
+> ms md-quiet-q 1\r\n
+> x\r\n
+< HD\r\n
+# q hides HD, not NF or EX
+> ms md-quiet-q-cas 1\r\n
+> x\r\n
+< HD\r\n
+> md md-quiet-q q\r\n
+> md md-quiet-q q\r\n
+> md md-quiet-q-cas q C1\r\n
+> mn\r\n
+< NF\r\n
+< EX\r\n
+< MN\r\n
+
+=== PASS md/cas-C
+> ms md-cas-C 1\r\n
+> x\r\n
+< HD\r\n
+> mg md-cas-C c\r\n
+< HD c95\r\n
+> md md-cas-C C1\r\n
+< EX\r\n
+> md md-cas-C C95\r\n
+< HD\r\n
+> md md-cas-C C95\r\n
+< NF\r\n
+
+=== PASS md/invalidate-I
+> ms md-invalidate-I 5 F5 T100\r\n
+> hello\r\n
+< HD\r\n
+> mg md-invalidate-I c\r\n
+< HD c96\r\n
+> md md-invalidate-I I\r\n
+< HD\r\n
+# the item keeps its value, flags and TTL, gets a new CAS, and is stale
+> mg md-invalidate-I v f t c\r\n
+< VA 5 f5 t100 c97 X W\r\n
+< hello\r\n
+> mg md-invalidate-I v\r\n
+< VA 5 Z X\r\n
+< hello\r\n
+
+=== PASS md/invalidate-I-with-T
+> ms md-invalidate-I-with-T 1 T100\r\n
+> x\r\n
+< HD\r\n
+> md md-invalidate-I-with-T I T30\r\n
+< HD\r\n
+> mg md-invalidate-I-with-T t\r\n
+< HD t30 X W\r\n
+
+=== PASS md/T-without-I-ignored
+> ms md-T-without-I-ignored 1 T100\r\n
+> x\r\n
+< HD\r\n
+# T without I: the item is deleted, T does nothing
+> md md-T-without-I-ignored T30\r\n
+< HD\r\n
+> mg md-T-without-I-ignored\r\n
+< EN\r\n
+
+=== PASS md/invalidate-I-with-E
+> ms md-invalidate-I-with-E 1\r\n
+> x\r\n
+< HD\r\n
+> md md-invalidate-I-with-E I E4242\r\n
+< HD\r\n
+> mg md-invalidate-I-with-E c\r\n
+< HD c4242 X W\r\n
+
+=== PASS md/invalidate-I-on-miss
+> md md-invalidate-I-on-miss I\r\n
+< NF\r\n
+
+=== PASS md/invalidate-I-twice
+> ms md-invalidate-I-twice 1\r\n
+> x\r\n
+< HD\r\n
+> md md-invalidate-I-twice I\r\n
+< HD\r\n
+> mg md-invalidate-I-twice\r\n
+< HD X W\r\n
+# a second invalidation resets the token: the next fetch wins again
+> md md-invalidate-I-twice I\r\n
+< HD\r\n
+> mg md-invalidate-I-twice\r\n
+< HD X W\r\n
+> mg md-invalidate-I-twice\r\n
+< HD Z X\r\n
+
+=== PASS md/recache-after-invalidate
+> ms md-recache-after-invalidate 3\r\n
+> old\r\n
+< HD\r\n
+> md md-recache-after-invalidate I\r\n
+< HD\r\n
+> mg md-recache-after-invalidate c v\r\n
+< VA 3 c106 X W\r\n
+< old\r\n
+# the winner stores with the CAS it saw: the item is fresh again
+> ms md-recache-after-invalidate 3 C106\r\n
+> new\r\n
+< HD\r\n
+> mg md-recache-after-invalidate v\r\n
+< VA 3\r\n
+< new\r\n
+
+=== PASS md/recache-after-invalidate-plain-set
+> ms md-recache-after-invalidate-plain-set 3\r\n
+> old\r\n
+< HD\r\n
+> md md-recache-after-invalidate-plain-set I\r\n
+< HD\r\n
+> mg md-recache-after-invalidate-plain-set\r\n
+< HD X W\r\n
+# a set without C also clears the stale state
+> ms md-recache-after-invalidate-plain-set 3\r\n
+> new\r\n
+< HD\r\n
+> mg md-recache-after-invalidate-plain-set v\r\n
+< VA 3\r\n
+< new\r\n
+
+=== PASS md/remove-value-x
+> ms md-remove-value-x 10 F99 T100\r\n
+> helloworld\r\n
+< HD\r\n
+> mg md-remove-value-x c\r\n
+< HD c111\r\n
+> md md-remove-value-x x\r\n
+< HD\r\n
+# the item is replaced by an empty one: client flags 0, TTL unlimited, CAS kept
+> mg md-remove-value-x v f s t c\r\n
+< VA 0 f0 s0 t-1 c111\r\n
+< \r\n
+
+=== PASS md/remove-value-x-takes-F-T-E
+> ms md-remove-value-x-takes-F-T-E 10 F99 T100\r\n
+> helloworld\r\n
+< HD\r\n
+# the empty item takes its flags, TTL and CAS from F, T and E
+> md md-remove-value-x-takes-F-T-E x F7 T30 E4444\r\n
+< HD\r\n
+> mg md-remove-value-x-takes-F-T-E v f t c\r\n
+< VA 0 f7 t30 c4444\r\n
+< \r\n
+
+=== PASS md/remove-value-x-with-I
+> ms md-remove-value-x-with-I 5 F9\r\n
+> hello\r\n
+< HD\r\n
+> md md-remove-value-x-with-I x I\r\n
+< HD\r\n
+# a tombstone: empty, stale, win on the next fetch
+> mg md-remove-value-x-with-I v f\r\n
+< VA 0 f0 X W\r\n
+< \r\n
+
+=== PASS md/remove-value-x-on-miss
+> md md-remove-value-x-on-miss x\r\n
+< NF\r\n
+
+=== PASS md/cas-C-with-I
+> ms md-cas-C-with-I 1\r\n
+> x\r\n
+< HD\r\n
+> mg md-cas-C-with-I c\r\n
+< HD c115\r\n
+> md md-cas-C-with-I I C1\r\n
+< EX\r\n
+> md md-cas-C-with-I I C115\r\n
+< HD\r\n
+> mg md-cas-C-with-I\r\n
+< HD X W\r\n
+
+=== PASS ma/increment
+> ms ma-increment 2\r\n
+> 10\r\n
+< HD\r\n
+> ma ma-increment\r\n
+< HD\r\n
+> ma ma-increment v\r\n
+< VA 2\r\n
+< 12\r\n
+> ma ma-increment v D5\r\n
+< VA 2\r\n
+< 17\r\n
+> ma ma-increment v MI D3\r\n
+< VA 2\r\n
+< 20\r\n
+> ma ma-increment v M+\r\n
+< VA 2\r\n
+< 21\r\n
+
+=== PASS ma/decrement
+> ms ma-decrement 2\r\n
+> 10\r\n
+< HD\r\n
+> ma ma-decrement v MD\r\n
+< VA 1\r\n
+< 9\r\n
+> ma ma-decrement v M- D4\r\n
+< VA 1\r\n
+< 5\r\n
+# decrement stops at 0
+> ma ma-decrement v MD D100\r\n
+< VA 1\r\n
+< 0\r\n
+> ma ma-decrement v MD\r\n
+< VA 1\r\n
+< 0\r\n
+
+=== PASS ma/decrement-pads-stored-value
+> ms ma-decrement-pads-stored-value 3\r\n
+> 100\r\n
+< HD\r\n
+> ma ma-decrement-pads-stored-value v MD\r\n
+< VA 2\r\n
+< 99\r\n
+# the response has the number; the stored value keeps its length, padded with spaces
+> mg ma-decrement-pads-stored-value v\r\n
+< VA 3\r\n
+< 99 \r\n
+# which still parses as a number
+> ma ma-decrement-pads-stored-value v\r\n
+< VA 3\r\n
+< 100\r\n
+
+=== PASS ma/increment-grows-value
+> ms ma-increment-grows-value 2\r\n
+> 99\r\n
+< HD\r\n
+> ma ma-increment-grows-value v\r\n
+< VA 3\r\n
+< 100\r\n
+> mg ma-increment-grows-value v s\r\n
+< VA 3 s3\r\n
+< 100\r\n
+
+=== PASS ma/overflow-wraps
+> ms ma-overflow-wraps 20\r\n
+> 18446744073709551615\r\n
+< HD\r\n
+> ma ma-overflow-wraps v\r\n
+< VA 1\r\n
+< 0\r\n
+> ms ma-overflow-wraps 20\r\n
+> 18446744073709551610\r\n
+< HD\r\n
+> ma ma-overflow-wraps v D10\r\n
+< VA 1\r\n
+< 4\r\n
+
+=== PASS ma/value-above-uint64
+> ms ma-value-above-uint64 20\r\n
+> 18446744073709551616\r\n
+< HD\r\n
+> ma ma-value-above-uint64 v\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS ma/non-numeric-value
+> ms ma-non-numeric-value 5\r\n
+> hello\r\n
+< HD\r\n
+> ma ma-non-numeric-value v\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+# the connection stays usable
+> mn\r\n
+< MN\r\n
+> ms ma-non-numeric-value-neg 2\r\n
+> -5\r\n
+< HD\r\n
+> ma ma-non-numeric-value-neg v\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+> ms ma-non-numeric-value-empty 0\r\n
+> \r\n
+< HD\r\n
+> ma ma-non-numeric-value-empty v\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+> ms ma-non-numeric-value-spaces 3\r\n
+>    \r\n
+< HD\r\n
+> ma ma-non-numeric-value-spaces v\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+
+=== PASS ma/leading-zeros-and-spaces
+> ms ma-leading-zeros-and-spaces 3\r\n
+> 007\r\n
+< HD\r\n
+> ma ma-leading-zeros-and-spaces v\r\n
+< VA 1\r\n
+< 8\r\n
+> ms ma-leading-zeros-and-spaces-sp 2\r\n
+>  7\r\n
+< HD\r\n
+> ma ma-leading-zeros-and-spaces-sp v\r\n
+< VA 1\r\n
+< 8\r\n
+
+=== PASS ma/miss
+> ma ma-miss v\r\n
+< NF\r\n
+> ma ma-miss O1 k\r\n
+< NF O1 kma-miss\r\n
+
+=== PASS ma/autovivify-N
+# N creates the item on a miss, with J as the value (default 0); the delta is not applied
+> ma ma-autovivify-N v N60 t\r\n
+< VA 1 t60\r\n
+< 0\r\n
+> ma ma-autovivify-N v N60\r\n
+< VA 1\r\n
+< 1\r\n
+> ma ma-autovivify-N-j v N60 J100 D5\r\n
+< VA 3\r\n
+< 100\r\n
+> ma ma-autovivify-N-j v N60 J100 D5\r\n
+< VA 3\r\n
+< 105\r\n
+> ma ma-autovivify-N-dec v N60 J100 MD\r\n
+< VA 3\r\n
+< 100\r\n
+
+=== PASS ma/autovivify-N-without-v
+> ma ma-autovivify-N-without-v N60\r\n
+< HD\r\n
+> mg ma-autovivify-N-without-v v\r\n
+< VA 1\r\n
+< 0\r\n
+
+=== PASS ma/J-without-N
+> ma ma-J-without-N v J100\r\n
+< NF\r\n
+
+=== PASS ma/return-flags
+> ms ma-return-flags 1 T100\r\n
+> 1\r\n
+< HD\r\n
+> ma ma-return-flags t c k O7 v\r\n
+< VA 1 t100 c153 kma-return-flags O7\r\n
+< 2\r\n
+# f, s, h, l are accepted and return nothing
+> ma ma-return-flags f s h l\r\n
+< HD\r\n
+
+=== PASS ma/ttl-T
+> ms ma-ttl-T 1\r\n
+> 1\r\n
+< HD\r\n
+# flags are applied in token order: t before T shows the old TTL
+> ma ma-ttl-T t T30\r\n
+< HD t-1\r\n
+> mg ma-ttl-T t\r\n
+< HD t30\r\n
+> ma ma-ttl-T T60 t\r\n
+< HD t60\r\n
+> mg ma-ttl-T t\r\n
+< HD t60\r\n
+
+=== PASS ma/cas-C
+> ms ma-cas-C 1\r\n
+> 1\r\n
+< HD\r\n
+> mg ma-cas-C c\r\n
+< HD c158\r\n
+> ma ma-cas-C C1 v\r\n
+< EX\r\n
+> ma ma-cas-C C158 v c\r\n
+< VA 1 c159\r\n
+< 2\r\n
+> ma ma-cas-C C158 v\r\n
+< EX\r\n
+
+=== PASS ma/explicit-cas-E
+> ms ma-explicit-cas-E 1\r\n
+> 1\r\n
+< HD\r\n
+> ma ma-explicit-cas-E E5555 c\r\n
+< HD c5555\r\n
+> ma ma-explicit-cas-E-viv N60 E6666 c\r\n
+< HD c6666\r\n
+
+=== PASS ma/quiet-q
+> ms ma-quiet-q 1\r\n
+> 1\r\n
+< HD\r\n
+# q hides HD and VA alike (unlike mg); NF and EX are returned
+> ma ma-quiet-q q\r\n
+> ma ma-quiet-q q v\r\n
+> ma ma-quiet-q-miss q\r\n
+> ma ma-quiet-q q C1\r\n
+> mn\r\n
+< NF\r\n
+< EX\r\n
+< MN\r\n
+# both increments were applied
+> mg ma-quiet-q v\r\n
+< VA 1\r\n
+< 3\r\n
+
+=== PASS ma/invalid-tokens
+> ms ma-invalid-tokens 1\r\n
+> 1\r\n
+< HD\r\n
+# ma reports every flag parsing error as one generic message
+> ma ma-invalid-tokens Dabc\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens D-1\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens N60 Jabc\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens MI MD\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens v v\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens a\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+> ma ma-invalid-tokens MX\r\n
+< CLIENT_ERROR invalid mode for ma M token\r\n
+> ma ma-invalid-tokens Mi\r\n
+< CLIENT_ERROR invalid mode for ma M token\r\n
+# a flag that is not a letter fails earlier, in the request parser
+> ma ma-invalid-tokens @\r\n
+< CLIENT_ERROR bad command line format\r\n
+# none of these closes the connection
+> mn\r\n
+< MN\r\n
+> mg ma-invalid-tokens v\r\n
+< VA 1\r\n
+< 1\r\n
+
+=== PASS ma/delta-max-uint64
+> ms ma-delta-max-uint64 1\r\n
+> 0\r\n
+< HD\r\n
+> ma ma-delta-max-uint64 v D18446744073709551615\r\n
+< VA 20\r\n
+< 18446744073709551615\r\n
+> ma ma-delta-max-uint64 v D18446744073709551616\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+
+=== PASS keys/max-length
+> ms aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\r\n
+> x\r\n
+< HD\r\n
+> mg aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS keys/too-long
+> mg bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb v\r\n
+< CLIENT_ERROR bad command line format\r\n
+> md bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n
+< CLIENT_ERROR bad command line format\r\n
+> ma bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n
+< CLIENT_ERROR invalid or duplicate flag\r\n
+# ms swallows the payload
+> ms bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1\r\n
+> x\r\n
+< CLIENT_ERROR bad command line format\r\n
+# the connection stays usable
+> mn\r\n
+< MN\r\n
+
+=== PASS keys/missing
+> mg\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+> md\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+> ma\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS keys/separator-is-space-runs
+> ms keys-separator-is-space-runs 1\r\n
+> x\r\n
+< HD\r\n
+# runs of spaces separate tokens; there is no empty key
+> mg  keys-separator-is-space-runs   v  \r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS keys/control-characters-accepted
+# the server does not reject control characters in keys (the protocol forbids them)
+> ms keys-control-characters-accepted\x01x 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x01x v\r\n
+< VA 1\r\n
+< x\r\n
+> ms keys-control-characters-accepted\x09x 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x09x v\r\n
+< VA 1\r\n
+< x\r\n
+> ms keys-control-characters-accepted\x0bx 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x0bx v\r\n
+< VA 1\r\n
+< x\r\n
+> ms keys-control-characters-accepted\x0cx 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x0cx v\r\n
+< VA 1\r\n
+< x\r\n
+> ms keys-control-characters-accepted\x7fx 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x7fx v\r\n
+< VA 1\r\n
+< x\r\n
+> ms keys-control-characters-accepted\x00x 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-control-characters-accepted\x00x v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS keys/non-ascii-accepted
+> ms keys-non-ascii-accepted-\xc3\xa9\xe6\xbc\xa2 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-non-ascii-accepted-\xc3\xa9\xe6\xbc\xa2 v k\r\n
+< VA 1 kkeys-non-ascii-accepted-\xc3\xa9\xe6\xbc\xa2\r\n
+< x\r\n
+
+=== PASS keys/bare-cr-is-part-of-key
+# only LF ends a line; a CR before it is stripped, any other CR is data
+> ms keys-bare-cr-is-part-of-key\rx 1\r\n
+> x\r\n
+< HD\r\n
+> mg keys-bare-cr-is-part-of-key\rx v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS base64/round-trip
+> ms YmluAP9rZXk= 1 b\r\n
+> x\r\n
+< HD\r\n
+# k returns the key encoded, followed by a b flag
+> mg YmluAP9rZXk= b k v\r\n
+< VA 1 kYmluAP9rZXk= b\r\n
+< x\r\n
+> md YmluAP9rZXk= b k\r\n
+< HD kYmluAP9rZXk= b\r\n
+
+=== PASS base64/shares-the-ascii-namespace
+> ms YmFzZTY0LXNoYXJlcy10aGUtYXNjaWktbmFtZXNwYWNl 1 b\r\n
+> x\r\n
+< HD\r\n
+# the decoded key is the item key: an ascii request finds it
+> mg base64-shares-the-ascii-namespace v\r\n
+< VA 1\r\n
+< x\r\n
+# the item remembers it was stored binary: k answers in base64 even to an ascii request
+> mg base64-shares-the-ascii-namespace k\r\n
+< HD kYmFzZTY0LXNoYXJlcy10aGUtYXNjaWktbmFtZXNwYWNl b\r\n
+
+=== PASS base64/decoded-key-may-contain-spaces
+> ms d2l0aCBzcGFjZQ0K 1 b\r\n
+> x\r\n
+< HD\r\n
+> mg d2l0aCBzcGFjZQ0K b v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS base64/invalid
+> mg !!!! b\r\n
+< CLIENT_ERROR error decoding key\r\n
+# unpadded
+> mg aGVsbG8 b\r\n
+< CLIENT_ERROR error decoding key\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS base64/length-limit-is-on-encoded-key
+# 186 bytes encode to 248
+> ms q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur 1 b\r\n
+> x\r\n
+< HD\r\n
+# 189 bytes encode to 252, over 250
+> mg q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urYWJj b\r\n
+< CLIENT_ERROR bad command line format\r\n
+
+=== PASS opaque/max-length
+> ms opaque-max-length 1\r\n
+> 1\r\n
+< HD\r\n
+# the 32-byte limit counts the O: the opaque itself is at most 31 bytes
+> mg opaque-max-length Oooooooooooooooooooooooooooooooo\r\n
+< HD Oooooooooooooooooooooooooooooooo\r\n
+> mg opaque-max-length Oooooooooooooooooooooooooooooooo v\r\n
+< VA 1 Oooooooooooooooooooooooooooooooo\r\n
+< 1\r\n
+> mg opaque-max-length Oooooooooooooooooooooooooooooooox\r\n
+< CLIENT_ERROR opaque token too long\r\n
+> mg opaque-max-length Oooooooooooooooooooooooooooooooox v\r\n
+< CLIENT_ERROR opaque token too long\r\n
+# on a miss too
+> mg opaque-max-length-miss Oooooooooooooooooooooooooooooooox\r\n
+< CLIENT_ERROR opaque token too long\r\n
+> ms opaque-max-length 1 Oooooooooooooooooooooooooooooooox\r\n
+> 2\r\n
+< CLIENT_ERROR opaque token too long\r\n
+> md opaque-max-length Oooooooooooooooooooooooooooooooox\r\n
+< CLIENT_ERROR opaque token too long\r\n
+> ma opaque-max-length Oooooooooooooooooooooooooooooooox\r\n
+< CLIENT_ERROR opaque token too long\r\n
+> mn\r\n
+< MN\r\n
+# the rejected ms did not store, the rejected md did not delete
+> mg opaque-max-length v\r\n
+< VA 1\r\n
+< 2\r\n
+
+=== PASS me/hit
+> ms me-hit 5 T100\r\n
+> hello\r\n
+< HD\r\n
+> me me-hit\r\n
+< ME me-hit exp=100 la=0 cas=185 fetch=no cls=1 size=70\r\n
+# me is not a fetch
+> mg me-hit h\r\n
+< HD h0\r\n
+> me me-hit\r\n
+< ME me-hit exp=100 la=0 cas=185 fetch=yes cls=1 size=70\r\n
+
+=== PASS me/unlimited
+> ms me-unlimited 1\r\n
+> x\r\n
+< HD\r\n
+> me me-unlimited\r\n
+< ME me-unlimited exp=-1 la=0 cas=186 fetch=no cls=1 size=72\r\n
+
+=== PASS me/miss
+> me me-miss\r\n
+< EN\r\n
+
+=== PASS me/base64
+> ms YmluAGtleQ== 1 b\r\n
+> x\r\n
+< HD\r\n
+# since 1.6.40: me only decodes the key if b is followed by another token
+> me YmluAGtleQ== b\r\n
+< EN\r\n
+> me YmluAGtleQ== b x\r\n
+< ME YmluAGtleQ== exp=-1 la=0 cas=187 fetch=no cls=1 size=67\r\n
+
+=== PASS mn/noop
+> mn\r\n
+< MN\r\n
+# extra tokens are ignored
+> mn foo v O1\r\n
+< MN\r\n
+
+=== PASS errors/unknown-command
+> xx key\r\n
+< ERROR\r\n
+> MG key v\r\n
+< ERROR\r\n
+> mz key\r\n
+< ERROR\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/empty-line
+> \r\n
+< CLIENT_ERROR bad command line format\r\n
+>    \r\n
+< ERROR\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/bare-lf-line-ending
+> ms errors-bare-lf-line-ending 1\r\n
+> x\r\n
+< HD\r\n
+> mg errors-bare-lf-line-ending v\n
+< VA 1\r\n
+< x\r\n
+> mg errors-bare-lf-line-ending\n
+< HD\r\n
+> md errors-bare-lf-line-ending-miss\n
+< NF\r\n
+> version\n
+< VERSION 1.6.47\r\n
+# since 1.6.40: mn with a bare LF is rejected
+> mn\n
+< CLIENT_ERROR bad command line format\r\n
+> ms errors-bare-lf-line-ending 1\n
+> x\r\n
+< HD\r\n
+# the data block must end with CRLF: the server waits for a third byte
+> ms errors-bare-lf-line-ending 1\n
+> x\n
+< <no response>
+> \n
+< CLIENT_ERROR bad data chunk\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/duplicate-flag
+> ms errors-duplicate-flag 1\r\n
+> x\r\n
+< HD\r\n
+> mg errors-duplicate-flag v v\r\n
+< CLIENT_ERROR duplicate flag\r\n
+> mg errors-duplicate-flag O1 O2\r\n
+< CLIENT_ERROR duplicate flag\r\n
+# only the first character of a token counts: T30 and T60 are both T
+> mg errors-duplicate-flag T30 T60\r\n
+< CLIENT_ERROR duplicate flag\r\n
+> md errors-duplicate-flag q q\r\n
+< CLIENT_ERROR duplicate flag\r\n
+> ms errors-duplicate-flag 1 T1 T2\r\n
+> y\r\n
+< CLIENT_ERROR duplicate flag\r\n
+> mn\r\n
+< MN\r\n
+> mg errors-duplicate-flag v\r\n
+< VA 1\r\n
+< x\r\n
+
+=== PASS errors/invalid-flag
+> ms errors-invalid-flag 1\r\n
+> x\r\n
+< HD\r\n
+# an unknown letter
+> mg errors-invalid-flag S5\r\n
+< CLIENT_ERROR invalid flag\r\n
+> mg errors-invalid-flag a\r\n
+< CLIENT_ERROR invalid flag\r\n
+> mg errors-invalid-flag 1\r\n
+< CLIENT_ERROR invalid flag\r\n
+# a flag that is not a letter or digit fails earlier, in the request parser
+> mg errors-invalid-flag @\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mg errors-invalid-flag \x7f\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mg errors-invalid-flag \xc3\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/flag-without-token-ignores-suffix
+> ms errors-flag-without-token-ignores-suffix 1\r\n
+> x\r\n
+< HD\r\n
+# flags that take no token ignore what follows the flag character
+> mg errors-flag-without-token-ignores-suffix value kkk\r\n
+< VA 1 kerrors-flag-without-token-ignores-suffix\r\n
+< x\r\n
+
+=== PASS errors/bad-numeric-token
+> ms errors-bad-numeric-token 1\r\n
+> x\r\n
+< HD\r\n
+> mg errors-bad-numeric-token T\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token Tabc\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token T1x\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token N\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token R\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token C\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token Cabc\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token E\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mg errors-bad-numeric-token E-1\r\n
+< CLIENT_ERROR bad token in command line format\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/too-many-tokens
+> ms errors-too-many-tokens 1\r\n
+> x\r\n
+< HD\r\n
+# command + key + 18 flags = 20 tokens: accepted (t comes before T60, so it shows the old TTL)
+> mg errors-too-many-tokens v k c f s t h l u q O1 P L T60 E1 R1 C1 x\r\n
+< VA 1 kerrors-too-many-tokens c195 f0 s1 t-1 h0 l0 O1\r\n
+< x\r\n
+# 21 tokens: rejected
+> mg errors-too-many-tokens v k c f s t h l u q O1 P L T60 E1 R1 C1 x I\r\n
+< CLIENT_ERROR options flags are too long\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/line-too-long-closes
+# more than 2048 bytes without a newline: the server closes the connection
+> mg aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...<3003 bytes total>...aaaaaaaaaaaaaaaaaaaa
+< <connection closed>
+
+=== PASS errors/long-line-with-newline
+# a long line is fine if it ends before the read buffer fills; the key is checked
+> mg aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...<3007 bytes total>...aaaaaaaaaaaaaaaa v\r\n
+< CLIENT_ERROR bad command line format\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS errors/http-request-closes
+> GET / HTTP/1.1\r\n
+< <connection closed>
+
+=== PASS errors/error-mid-pipeline
+> ms errors-error-mid-pipeline 1\r\n
+> x\r\n
+< HD\r\n
+# errors take their place in the response stream, the next commands run
+> mg errors-error-mid-pipeline v O1\r\n
+> xx\r\n
+> mg errors-error-mid-pipeline v v O3\r\n
+> mg errors-error-mid-pipeline-miss v O4\r\n
+> mg errors-error-mid-pipeline v O5\r\n
+< VA 1 O1\r\n
+< x\r\n
+< ERROR\r\n
+< CLIENT_ERROR duplicate flag\r\n
+< EN O4\r\n
+< VA 1 O5\r\n
+< x\r\n
+
+=== PASS errors/quiet-does-not-hide-errors
+> mg errors-quiet-does-not-hide-errors q v v\r\n
+> md errors-quiet-does-not-hide-errors q @\r\n
+> mn\r\n
+< CLIENT_ERROR duplicate flag\r\n
+< CLIENT_ERROR bad command line format\r\n
+< MN\r\n
+
+=== PASS pipeline/responses-in-order
+> ms pipeline-responses-in-order-1 2 O1\r\n
+> v1\r\n
+> ms pipeline-responses-in-order-2 2 O2\r\n
+> v2\r\n
+> mg pipeline-responses-in-order-1 v O3\r\n
+> mg pipeline-responses-in-order-miss v O4\r\n
+> mg pipeline-responses-in-order-2 v O5\r\n
+> md pipeline-responses-in-order-1 O6\r\n
+> ma pipeline-responses-in-order-2 O7\r\n
+> mn\r\n
+< HD O1\r\n
+< HD O2\r\n
+< VA 2 O3\r\n
+< v1\r\n
+< EN O4\r\n
+< VA 2 O5\r\n
+< v2\r\n
+< HD O6\r\n
+< CLIENT_ERROR cannot increment or decrement non-numeric value\r\n
+< MN\r\n
+
+=== PASS pipeline/quiet-batch
+> ms pipeline-quiet-batch-2 3\r\n
+> two\r\n
+< HD\r\n
+> mg pipeline-quiet-batch-0 v k q\r\n
+> mg pipeline-quiet-batch-1 v k q\r\n
+> mg pipeline-quiet-batch-2 v k q\r\n
+> mg pipeline-quiet-batch-3 v k q\r\n
+> mn\r\n
+< VA 3 kpipeline-quiet-batch-2\r\n
+< two\r\n
+< MN\r\n
+
+=== PASS pipeline/large-quiet-batch
+# 2000 quiet misses in one write (78894 bytes), then mn
+> mg pipeline-large-quiet-batch-0 v q\r\n
+> mg pipeline-large-quiet-batch-1 v q\r\n
+> mg pip...<78894 bytes total>...batch-1999 v q\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS pipeline/split-payload
+# the payload may arrive in pieces
+> ms pipeline-split-payload 10\r\n
+> hel
+< <no response>
+> lowor
+> ld\r
+> \n
+< HD\r\n
+> mg pipeline-split-payload v\r\n
+< VA 10\r\n
+< helloworld\r\n
+
+=== PASS pipeline/split-command-line
+> ms pipeline-split-command-line 1\r\n
+> x\r\n
+< HD\r\n
+> mg pipeline-split-command-line
+< <no response>
+>  v\r
+> \n
+< VA 1\r\n
+< x\r\n
+
+=== PASS text/set-then-mg
+> set text-set-then-mg 42 0 5\r\n
+> hello\r\n
+< STORED\r\n
+> mg text-set-then-mg v f t\r\n
+< VA 5 f42 t-1\r\n
+< hello\r\n
+
+=== PASS text/ms-then-get
+> ms text-ms-then-get 5 F7\r\n
+> world\r\n
+< HD\r\n
+> get text-ms-then-get\r\n
+< VALUE text-ms-then-get 7 5\r\n
+< world\r\n
+< END\r\n
+> mg text-ms-then-get c\r\n
+< HD c203\r\n
+# gets shows the same CAS as mg c
+> gets text-ms-then-get\r\n
+< VALUE text-ms-then-get 7 5 203\r\n
+< world\r\n
+< END\r\n
+
+=== PASS text/cas-with-meta-cas
+> ms text-cas-with-meta-cas 1\r\n
+> x\r\n
+< HD\r\n
+> mg text-cas-with-meta-cas c\r\n
+< HD c204\r\n
+> cas text-cas-with-meta-cas 0 0 1 204\r\n
+> y\r\n
+< STORED\r\n
+> cas text-cas-with-meta-cas 0 0 1 204\r\n
+> z\r\n
+< EXISTS\r\n
+
+=== PASS text/incr-decr-touch-delete
+> ms text-incr-decr-touch-delete 2\r\n
+> 10\r\n
+< HD\r\n
+> incr text-incr-decr-touch-delete 5\r\n
+< 15\r\n
+> decr text-incr-decr-touch-delete 20\r\n
+< 0\r\n
+> touch text-incr-decr-touch-delete 60\r\n
+< TOUCHED\r\n
+> mg text-incr-decr-touch-delete t\r\n
+< HD t60\r\n
+> gat 30 text-incr-decr-touch-delete\r\n
+< VALUE text-incr-decr-touch-delete 0 2\r\n
+< 0 \r\n
+< END\r\n
+> delete text-incr-decr-touch-delete\r\n
+< DELETED\r\n
+> delete text-incr-decr-touch-delete\r\n
+< NOT_FOUND\r\n
+
+=== PASS text/get-binary-key
+> ms dGV4dC1nZXQtYmluYXJ5LWtleQ== 1 b\r\n
+> x\r\n
+< HD\r\n
+# the text protocol sees the decoded key
+> get text-get-binary-key\r\n
+< VALUE text-get-binary-key 0 1\r\n
+< x\r\n
+< END\r\n
+
+=== PASS text/get-stale-item
+> ms text-get-stale-item 1\r\n
+> x\r\n
+< HD\r\n
+> md text-get-stale-item I\r\n
+< HD\r\n
+# get returns a stale item with no sign that it is stale
+> get text-get-stale-item\r\n
+< VALUE text-get-stale-item 0 1\r\n
+< x\r\n
+< END\r\n
+# and does not consume the win token
+> mg text-get-stale-item\r\n
+< HD X W\r\n
+
+=== PASS text/get-vivified-stub
+> mg text-get-vivified-stub N30\r\n
+< HD W\r\n
+> get text-get-vivified-stub\r\n
+< VALUE text-get-vivified-stub 0 0\r\n
+< \r\n
+< END\r\n
+
+=== PASS text/version-and-verbosity
+> version\r\n
+< VERSION 1.6.47\r\n
+> verbosity 0\r\n
+< OK\r\n
+
+=== PASS text/quit
+> quit\r\n
+< <connection closed>
+
+=== PASS text/flush-all
+> ms text-flush-all 1\r\n
+> x\r\n
+< HD\r\n
+> flush_all\r\n
+< OK\r\n
+> mg text-flush-all v\r\n
+< EN\r\n
+# noreply suppresses OK
+> flush_all noreply\r\n
+> mn\r\n
+< MN\r\n
+
+=== PASS text/flush-all-delayed
+> ms text-flush-all-delayed 1\r\n
+> x\r\n
+< HD\r\n
+> flush_all 2\r\n
+< OK\r\n
+> mg text-flush-all-delayed v\r\n
+< VA 1\r\n
+< x\r\n
+# sleep 3s
+> mg text-flush-all-delayed v\r\n
+< EN\r\n
+
+# 141 cases, 0 failed

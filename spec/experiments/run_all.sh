@@ -1,41 +1,33 @@
 #!/bin/bash
-# Run all experiments and capture their output
+# Run the experiments against a fresh memcached container and record the
+# transcript in results/memcached-<version>.txt.
+#
+#   ./run_all.sh            # the version below
+#   ./run_all.sh 1.6.38     # any tag of the official memcached image
+#
+# To run against a server you already have, use: go run . -addr host:port
+# (it flushes that server first).
 
-set -e
+set -euo pipefail
 
-# Ensure memcached is running
-if ! nc -z 127.0.0.1 11211 2>/dev/null; then
-    echo "Error: memcached is not running on 127.0.0.1:11211"
-    echo "Please start it with: docker run -d --name memcached-test -p 11211:11211 memcached:1.6"
-    exit 1
-fi
+version="${1:-1.6.47}"
+name="memcache-spec-experiments-$$"
+port=21211
 
-echo "Running all experiments and capturing output..."
-echo
+cd "$(dirname "$0")"
 
-# Array of experiment files
-experiments=(
-    "01_metaget_basic.go"
-    "02_metaset_modes.go"
-    "03_metadelete.go"
-    "04_metaarithmetic.go"
-    "05_edge_cases.go"
-    "06_protocol_edge_cases.go"
-)
+docker run -d --rm --name "$name" -p "127.0.0.1:$port:11211" "memcached:$version" >/dev/null
+trap 'docker stop "$name" >/dev/null' EXIT
 
-# Run each experiment and capture output
-for exp in "${experiments[@]}"; do
-    if [ -f "$exp" ]; then
-        output_file="${exp%.go}.output.txt"
-        echo "Running $exp -> $output_file"
-        go run "$exp" > "$output_file" 2>&1
-        echo "  ✓ Completed"
-    else
-        echo "  ⚠ File not found: $exp"
-    fi
+for _ in $(seq 50); do
+    nc -z 127.0.0.1 "$port" 2>/dev/null && break
+    sleep 0.1
 done
 
-echo
-echo "All experiments completed!"
-echo "Output files created:"
-ls -1 *.output.txt
+mkdir -p results
+out="results/memcached-$version.txt"
+status=0
+go run . -addr "127.0.0.1:$port" > "$out" || status=$?
+tail -1 "$out"
+echo "transcript: $out"
+exit "$status"

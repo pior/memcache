@@ -94,6 +94,19 @@ jobs:
       with:
         go-version: ${{ matrix.go-version }}
 
+    # The two modules release in lockstep, and the replace directive hides a
+    # stale require from every build here. The newest version in CHANGELOG.md
+    # is the one being released, or the last one released.
+    - name: Check otelmemcache requires the core version being released
+      run: |
+        required=$(go mod edit -json otelmemcache/go.mod |
+          jq -r '.Require[] | select(.Path == "github.com/pior/memcache") | .Version')
+        released=v$(awk -F'[][]' '/^## \[[0-9]/ { print $2; exit }' CHANGELOG.md)
+        if [ "$required" != "$released" ]; then
+          echo "::error::otelmemcache/go.mod requires github.com/pior/memcache $required, but the newest version in CHANGELOG.md is $released"
+          exit 1
+        fi
+
     - name: Download dependencies
       working-directory: otelmemcache
       run: go mod download

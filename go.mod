@@ -8,7 +8,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.4
 	github.com/sony/gobreaker/v2 v2.4.0
 	github.com/stretchr/testify v1.12.1
-	github.com/zeebo/xxh3 v1.2.0
+	github.com/zeebo/xxh3 v1.2.1
 )
 
 require (

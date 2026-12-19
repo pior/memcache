@@ -163,7 +163,7 @@ jobs:
       if: >-
         github.event_name == 'issue_comment' ||
         github.event.pull_request.head.repo.full_name == github.repository
-      uses: marocchino/sticky-pull-request-comment@v3
+      uses: marocchino/sticky-pull-request-comment@v4
       with:
         header: benchmark
         number: ${{ steps.pr.outputs.number }}
